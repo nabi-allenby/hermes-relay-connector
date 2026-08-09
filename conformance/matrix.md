@@ -40,7 +40,7 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 | --- | --- | --- |
 | `inbound {event, bufferId?}`; live delivery has NO bufferId; bufferId ⇒ buffered replay requiring `inbound_ack` | contract §3.2 | ✅ both paths (R2): live when drained, seq-as-bufferId when buffered; probe + buffer_flow tests |
 | MessageEvent wire form: always-present SessionSource keys (platform, chat_id, chat_type, chat_name, user_id, user_name, thread_id, chat_topic) | contract §3 table, `_event_from_wire` | ✅ probe parses via the real `_event_from_wire`; Rust test asserts key presence |
-| Discord `scope_id` (guild) discriminator — the #1 session-collision risk | contract §3 | ⏳ R3 (echo platform is dm-only) |
+| Discord `scope_id` (guild) discriminator — the #1 session-collision risk | contract §3 | ✅ (R3) guild id on every guild message, absent on DMs; fixture-tested |
 | `interrupt_inbound`, `passthrough_forward`, `context`/`context_error`, `prompt_response`, `reply_to` enrichment | contract §3/§5 | ⏳ R3+ (post-gate for passthrough/prompt) |
 
 ## Outbound (contract §4)
@@ -68,7 +68,8 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 | Caller-identity bearer (Nous Portal / OIDC) introspected to tenant | §6.1 | ⚠ R1: single-tenant mode — the single-use enrollment token is the proof; identity bearer accepted, not introspected. Real OIDC post-gate. |
 | `POST /relay/provision` body incl. routeKeys/instanceId/wakeUrl/displayName → same response + `routeKeys`; re-provision per boot rotates secret within verify window | `_post_provision`, `self_provision_relay` | ✅ mechanics; ⚠ auth is pre-shared `HERMOD_PROVISION_TOKEN` (disabled when unset), not NAS/OIDC |
 | Deprovision/revoke: secrets stop verifying AND live sockets close 4401; post-handshake 4401 = terminal client-side | contract §3 opt-out, Unit 7d-B | ✅ probe observed the pinned client latch + stop reconnecting |
-| `POST /relay/policy`, `/manage/*` management plane | contract §7 | ⏳ post-gate (fail-soft on the gateway: absence never blocks boot) |
+| `POST /relay/policy` relevance declaration (per-gateway token auth, full-replace, absent-row default = native defaults) | contract §7.2/§7.3 | ✅ (R3) applied in the Discord delivery gate |
+| `/manage/*` management plane (link codes, scope claims, principal policy) | contract §7.2 | ⏳ post-gate |
 
 ## R1 verification runs (2026-08-09)
 
@@ -98,3 +99,18 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
   delivery post-ack), backlog replayed in order on the new handshake, the real
   transport's auto-`inbound_ack`s advanced the cursor, third connection saw no
   redelivery.
+
+## R3 verification runs (2026-08-10)
+
+- `cargo test`: 40/40 — incl. twilight-model fixture tests (guild `scope_id`
+  presence/DM absence, bot-mention stripping, attachment media mapping, reply
+  `is_own`, command type) and `/relay/policy` + `/admin/v1/routes` auth tests.
+- **Live (R3 exit criterion met):** the connector authenticated a real Discord
+  bot ("Apollo") and fronted the user's unmodified desktop gateway: DM and
+  @mention server-channel conversations answered end to end (typing indicator,
+  relevance gate ignoring unaddressed channel chatter).
+- **Two-instance isolation (G-AC #4):** a second headless gateway
+  (`HERMES_HOME` recipe, probe B4) enrolled and connected concurrently; a
+  channel bound via `/admin/v1/routes` routed to it while DMs stayed on the
+  default gateway. Outbox evidence: agent 2 stored "goldfinger" in its memory;
+  agent 1, asked in the DM, had no knowledge of it. No cross-talk.
