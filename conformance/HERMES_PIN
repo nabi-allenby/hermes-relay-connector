@@ -1,2 +1,2 @@
 # Pinned counterparty for conformance runs (repo@commit, verified 2026-08-09)
-NousResearch/hermes-agent@c9411b7  # v0.20.0 HEAD — relay round-trip PASS
+NousResearch/hermes-agent@244d296  # main — relay round-trip 22/22 PASS; pin+1 vs c9411b7, no relay-path changes; live probe B1 PASS
