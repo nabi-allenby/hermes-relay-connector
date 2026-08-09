@@ -43,14 +43,14 @@ pub struct CapabilityDescriptor {
 }
 
 impl CapabilityDescriptor {
-    /// The echo platform's descriptor: what Hermod advertises in R1 before the
+    /// The echo platform's descriptor: what the connector advertises in R1 before the
     /// Discord adapter exists. `platform` echoes the hello'd identity so the
     /// gateway's per-platform descriptor map stays coherent.
     pub fn echo(platform: &str) -> Self {
         Self {
             contract_version: CONTRACT_VERSION,
             platform: platform.to_string(),
-            label: "Hermod Echo".to_string(),
+            label: "Relay Echo".to_string(),
             max_message_length: 2000,
             supports_draft_streaming: false,
             supports_edit: true,
