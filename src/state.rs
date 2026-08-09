@@ -33,6 +33,8 @@ pub struct SessionHandle {
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub store: Store,
+    /// The Discord platform adapter, when a bot token is configured.
+    pub discord: Option<Arc<crate::discord::Discord>>,
     inner: Arc<Inner>,
 }
 
@@ -51,10 +53,11 @@ struct Inner {
 }
 
 impl AppState {
-    pub fn new(cfg: Config, store: Store) -> Self {
+    pub fn new(cfg: Config, store: Store, discord: Option<Arc<crate::discord::Discord>>) -> Self {
         Self {
             cfg: Arc::new(cfg),
             store,
+            discord,
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashMap::new()),
                 session_counter: AtomicU64::new(1),

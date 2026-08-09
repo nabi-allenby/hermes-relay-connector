@@ -271,3 +271,61 @@ async fn provision_endpoint_round_trip() {
         "descriptor"
     );
 }
+
+#[tokio::test]
+async fn relay_policy_requires_gateway_token() {
+    let server = TestServer::start().await;
+    let (secret, _) = server.enroll("gw-policy").await;
+
+    // No/bad auth is rejected.
+    let denied = server
+        .http
+        .post(format!("{}/relay/policy", server.base))
+        .bearer_auth("garbage")
+        .json(&json!({ "platform": "discord", "requireAddress": false }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(denied.status(), 401);
+
+    // The gateway's own upgrade token authenticates the declaration (§7.2).
+    let ok = server
+        .http
+        .post(format!("{}/relay/policy", server.base))
+        .bearer_auth(upgrade_token("gw-policy", &secret))
+        .json(&json!({
+            "platform": "discord",
+            "requireAddress": false,
+            "freeResponseScopes": ["c1"],
+            "allowOtherBots": true,
+        }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn admin_routes_bind_chats_to_gateways() {
+    let server = TestServer::start().await;
+    server.enroll("gw-a").await;
+
+    // Unknown gateway refused; known gateway binds.
+    let missing = server
+        .http
+        .post(format!("{}/admin/v1/routes", server.base))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "chatId": "c-1", "gatewayId": "gw-ghost" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(missing.status(), 404);
+
+    let ok = server
+        .admin_post(
+            "/admin/v1/routes",
+            json!({ "chatId": "c-1", "gatewayId": "gw-a" }),
+        )
+        .await;
+    assert_eq!(ok["ok"], true);
+}

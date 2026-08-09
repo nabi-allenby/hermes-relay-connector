@@ -159,10 +159,15 @@ impl SessionCtx {
                     self.identities.push((platform.clone(), bot_id));
                 }
                 // One descriptor per hello'd identity; the FIRST resolves the
-                // gateway's handshake() (contract §1 / Phase 1.5 Shape A).
-                out.push(ConnectorFrame::Descriptor {
-                    descriptor: CapabilityDescriptor::echo(&platform),
-                });
+                // gateway's handshake() (contract §1 / Phase 1.5 Shape A). A
+                // discord hello gets the real platform descriptor when the
+                // adapter is armed; anything else fronts the echo platform.
+                let descriptor = if platform == "discord" && self.state.discord.is_some() {
+                    CapabilityDescriptor::discord()
+                } else {
+                    CapabilityDescriptor::echo(&platform)
+                };
+                out.push(ConnectorFrame::Descriptor { descriptor });
                 // A NEW handshake is the §3.2 drain trigger: replay the
                 // backlog ack-gated, then flip back to live.
                 if !self.helloed {
@@ -176,12 +181,29 @@ impl SessionCtx {
                 platform,
                 ..
             } => {
-                let result = execute_echo_action(
-                    &self.state,
-                    &self.gateway_id,
-                    &action,
-                    platform.as_deref(),
-                );
+                // Per-frame egress platform tag, falling back to the session's
+                // default (first hello'd) identity — Phase 1.5 semantics.
+                let target = platform
+                    .clone()
+                    .or_else(|| self.identities.first().map(|(p, _)| p.clone()))
+                    .unwrap_or_else(|| "echo".to_string());
+                let result = match (&self.state.discord, target.as_str()) {
+                    (Some(discord), "discord") => {
+                        self.state.echo_record(json!({
+                            "kind": "outbound",
+                            "gateway_id": self.gateway_id,
+                            "platform": "discord",
+                            "action": action,
+                        }));
+                        discord.execute_action(&action).await
+                    }
+                    _ => execute_echo_action(
+                        &self.state,
+                        &self.gateway_id,
+                        &action,
+                        platform.as_deref(),
+                    ),
+                };
                 out.push(ConnectorFrame::OutboundResult { request_id, result });
             }
             GatewayFrame::InboundAck { buffer_id } => match buffer_id.parse::<i64>().ok() {

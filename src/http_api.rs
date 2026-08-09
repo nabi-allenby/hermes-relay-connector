@@ -20,6 +20,8 @@ pub fn router(state: AppState) -> Router {
         .route("/relay", get(relay_ws::relay_upgrade))
         .route("/relay/enroll", post(relay_enroll))
         .route("/relay/provision", post(relay_provision))
+        .route("/relay/policy", post(relay_policy))
+        .route("/admin/v1/routes", post(admin_set_route))
         .route("/admin/v1/enroll-tokens", post(admin_mint_enroll_token))
         .route("/admin/v1/instances", get(admin_list_instances))
         .route(
@@ -368,62 +370,138 @@ async fn echo_inbound(
         "media_urls": [],
     });
 
-    // Connected: route through the session actor (it decides live/buffered).
-    // A send failure means the session closed under us — fall through to the
-    // durable buffer path rather than dropping the event.
-    let mut event = event;
-    if let Some(session) = state.session_for(&body.gateway_id) {
-        match session.tx.send(SessionCommand::Inbound(event)).await {
-            Ok(()) => return Json(json!({ "delivered": true })).into_response(),
-            Err(tokio::sync::mpsc::error::SendError(SessionCommand::Inbound(ev))) => event = ev,
-            Err(_) => unreachable!("we sent Inbound"),
+    match crate::deliver::deliver_or_buffer(&state, &body.gateway_id, event).await {
+        crate::deliver::Delivery::Delivered => Json(json!({ "delivered": true })).into_response(),
+        crate::deliver::Delivery::Buffered(seq) => {
+            Json(json!({ "buffered": true, "bufferId": seq.to_string() })).into_response()
         }
-    }
-
-    // Disconnected: buffer durably; wake on the first buffered event.
-    match state.store.get_gateway(&body.gateway_id).await {
-        Ok(Some(record)) => match state.store.append_buffer(&body.gateway_id, &event).await {
-            Ok((seq, was_empty)) => {
-                if was_empty {
-                    maybe_wake(&state, &record);
-                }
-                Json(json!({ "buffered": true, "bufferId": seq.to_string() })).into_response()
-            }
-            Err(err) => {
-                warn!(%err, gateway_id = body.gateway_id, "buffer append failed");
-                error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
-            }
-        },
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "unknown gateway"),
-        Err(err) => {
-            warn!(%err, "store error");
+        crate::deliver::Delivery::UnknownGateway => {
+            error_response(StatusCode::NOT_FOUND, "unknown gateway")
+        }
+        crate::deliver::Delivery::StoreError => {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
         }
     }
 }
 
-/// Contract §3.3: payload-free, unsigned GET to the instance's registered
-/// wakeUrl — it carries no tenant data and only means "you have buffered work,
-/// reconnect." Best-effort (failures swallowed), rate-limited per instance.
-fn maybe_wake(state: &AppState, record: &crate::store::GatewayRecord) {
-    let Some(wake_url) = record.wake_url.clone().filter(|u| !u.is_empty()) else {
-        return;
+// ── relay policy (contract §7.3) ────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PolicyBody {
+    platform: String,
+    #[serde(default = "default_true", rename = "requireAddress")]
+    require_address: bool,
+    #[serde(default, rename = "freeResponseScopes")]
+    free_response_scopes: Vec<String>,
+    #[serde(default, rename = "allowOtherBots")]
+    allow_other_bots: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /relay/policy` — the gateway declares its relevance policy at boot,
+/// authenticated with its per-gateway upgrade token (§7.2 dual-auth; the
+/// instance is resolved from OUR store via the verified token, never from the
+/// body). Full replace, idempotent.
+async fn relay_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PolicyBody>,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing bearer");
     };
-    let cooldown = std::time::Duration::from_secs(state.cfg.wake_cooldown_secs);
-    if !state.wake_poke_allowed(&record.gateway_id, cooldown) {
-        return;
-    }
-    let gateway_id = record.gateway_id.clone();
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
-        match client.get(&wake_url).send().await {
-            Ok(resp) => info!(gateway_id, status = %resp.status(), "wake poke sent"),
-            Err(err) => info!(gateway_id, %err, "wake poke failed (best-effort, swallowed)"),
+    let Some(gateway_id) = crate::auth::peek_payload(token) else {
+        return error_response(StatusCode::UNAUTHORIZED, "malformed token");
+    };
+    let record = match state.store.get_gateway(&gateway_id).await {
+        Ok(Some(r)) if !r.revoked => r,
+        Ok(_) => return error_response(StatusCode::UNAUTHORIZED, "unknown or revoked gateway"),
+        Err(err) => {
+            warn!(%err, "policy: store error");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error");
         }
-    });
+    };
+    if crate::auth::verify_token(token, &record.secrets, crate::store::now_unix()).is_none() {
+        return error_response(StatusCode::UNAUTHORIZED, "bad signature");
+    }
+    match state
+        .store
+        .set_relay_policy(
+            &gateway_id,
+            body.platform.trim(),
+            body.require_address,
+            &body.free_response_scopes,
+            body.allow_other_bots,
+        )
+        .await
+    {
+        Ok(()) => {
+            info!(
+                gateway_id,
+                platform = body.platform,
+                "relevance policy declared"
+            );
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            warn!(%err, "policy write failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
+}
+
+// ── chat routing (R3 multi-instance) ────────────────────────────────────
+
+#[derive(Deserialize)]
+struct RouteBody {
+    #[serde(default = "default_platform")]
+    platform: String,
+    #[serde(rename = "chatId")]
+    chat_id: String,
+    #[serde(rename = "gatewayId")]
+    gateway_id: String,
+}
+
+fn default_platform() -> String {
+    "discord".to_string()
+}
+
+/// `POST /admin/v1/routes` — bind a platform chat to a gateway instance
+/// (per-chat routing; G-AC #4 two-instance isolation).
+async fn admin_set_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RouteBody>,
+) -> Response {
+    if let Some(resp) = admin_denied(&state, &headers) {
+        return resp;
+    }
+    match state.store.get_gateway(&body.gateway_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "unknown gateway"),
+        Err(err) => {
+            warn!(%err, "route: store error");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error");
+        }
+    }
+    match state
+        .store
+        .set_chat_route(
+            body.platform.trim(),
+            body.chat_id.trim(),
+            body.gateway_id.trim(),
+        )
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => {
+            warn!(%err, "route write failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
 }
 
 async fn echo_outbox(State(state): State<AppState>, headers: HeaderMap) -> Response {
