@@ -43,6 +43,34 @@ pub struct CapabilityDescriptor {
 }
 
 impl CapabilityDescriptor {
+    /// The Discord platform's descriptor (R3): 2000-char limit, edit-based
+    /// streaming, Discord markdown dialect. `supports_threads` and the media/
+    /// prompt/react ops are post-gate — correctly not advertised, so the
+    /// gateway degrades per `supported_ops` discovery.
+    pub fn discord() -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            platform: "discord".to_string(),
+            label: "Discord".to_string(),
+            max_message_length: 2000,
+            supports_draft_streaming: false,
+            supports_edit: true,
+            supports_threads: false,
+            markdown_dialect: "discord".to_string(),
+            len_unit: "chars".to_string(),
+            emoji: "\u{1F4AC}".to_string(),
+            platform_hint: "Discord".to_string(),
+            pii_safe: false,
+            supports_context: false,
+            supported_ops: vec![
+                "send".to_string(),
+                "edit".to_string(),
+                "typing".to_string(),
+                "get_chat_info".to_string(),
+            ],
+        }
+    }
+
     /// The echo platform's descriptor: what the connector advertises in R1 before the
     /// Discord adapter exists. `platform` echoes the hello'd identity so the
     /// gateway's per-platform descriptor map stays coherent.

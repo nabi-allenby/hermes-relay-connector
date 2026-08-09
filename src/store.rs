@@ -114,6 +114,20 @@ impl Store {
                 created_at  INTEGER NOT NULL,
                 PRIMARY KEY (gateway_id, seq)
             );
+            CREATE TABLE IF NOT EXISTS chat_routes (
+                platform    TEXT NOT NULL,
+                chat_id     TEXT NOT NULL,
+                gateway_id  TEXT NOT NULL,
+                PRIMARY KEY (platform, chat_id)
+            );
+            CREATE TABLE IF NOT EXISTS relay_policies (
+                gateway_id      TEXT NOT NULL,
+                platform        TEXT NOT NULL,
+                require_address INTEGER NOT NULL DEFAULT 1,
+                free_scopes     TEXT NOT NULL DEFAULT '[]',
+                allow_bots      INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (gateway_id, platform)
+            );
             "#,
         )
         .execute(&self.pool)
@@ -422,6 +436,93 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(self.buffer_len(gateway_id).await? == 0)
+    }
+
+    // ── chat routing (R3 multi-instance) ─────────────────────────────────
+
+    /// Bind a platform chat to a gateway (admin-driven; G-AC #4 isolation).
+    pub async fn set_chat_route(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        gateway_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_routes (platform, chat_id, gateway_id) VALUES (?, ?, ?)
+             ON CONFLICT (platform, chat_id) DO UPDATE SET gateway_id = excluded.gateway_id",
+        )
+        .bind(platform)
+        .bind(chat_id)
+        .bind(gateway_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_chat_route(&self, platform: &str, chat_id: &str) -> Result<Option<String>> {
+        let row =
+            sqlx::query("SELECT gateway_id FROM chat_routes WHERE platform = ? AND chat_id = ?")
+                .bind(platform)
+                .bind(chat_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.get("gateway_id")))
+    }
+
+    // ── relevance policy (contract §7.3) ─────────────────────────────────
+
+    /// Full-replace upsert of a gateway's declared relevance policy — the
+    /// gateway re-declares every boot, mirroring the routeKeys upsert.
+    pub async fn set_relay_policy(
+        &self,
+        gateway_id: &str,
+        platform: &str,
+        require_address: bool,
+        free_scopes: &[String],
+        allow_bots: bool,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO relay_policies (gateway_id, platform, require_address, free_scopes, allow_bots)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (gateway_id, platform) DO UPDATE SET
+               require_address = excluded.require_address,
+               free_scopes = excluded.free_scopes,
+               allow_bots = excluded.allow_bots",
+        )
+        .bind(gateway_id)
+        .bind(platform)
+        .bind(require_address as i64)
+        .bind(serde_json::to_string(free_scopes)?)
+        .bind(allow_bots as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// (require_address, free_scopes, allow_bots) for a gateway+platform. The
+    /// absent-row default matches the native adapter's defaults: mention-gated
+    /// multi-party chats, no free-response scopes, bot authors dropped.
+    pub async fn get_relay_policy(
+        &self,
+        gateway_id: &str,
+        platform: &str,
+    ) -> Result<(bool, Vec<String>, bool)> {
+        let row = sqlx::query(
+            "SELECT require_address, free_scopes, allow_bots FROM relay_policies
+             WHERE gateway_id = ? AND platform = ?",
+        )
+        .bind(gateway_id)
+        .bind(platform)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok((
+                r.get::<i64, _>("require_address") != 0,
+                serde_json::from_str(&r.get::<String, _>("free_scopes")).unwrap_or_default(),
+                r.get::<i64, _>("allow_bots") != 0,
+            )),
+            None => Ok((true, Vec::new(), false)),
+        }
     }
 
     /// Revoke a gateway: its secrets stop verifying (upgrade → close 4401) and,

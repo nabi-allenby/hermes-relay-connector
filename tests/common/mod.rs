@@ -36,6 +36,8 @@ impl TestServer {
             provision_token: Some(PROVISION_TOKEN.into()),
             tenant: "test-tenant".into(),
             wake_cooldown_secs: 60,
+            discord_token: None,
+            default_gateway: None,
         };
         let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

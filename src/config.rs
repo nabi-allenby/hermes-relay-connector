@@ -22,6 +22,40 @@ pub struct Config {
     /// Minimum seconds between wake pokes to one instance (contract §3.3:
     /// one poke per cooldown window, not per event).
     pub wake_cooldown_secs: u64,
+    /// Discord bot token (R3). `HRC_DISCORD_TOKEN_FILE` (preferred — the token
+    /// never appears in a process environment) or `HRC_DISCORD_TOKEN`. Unset ⇒
+    /// the Discord adapter is disabled and only the echo platform runs.
+    pub discord_token: Option<String>,
+    /// Gateway that receives Discord chats with no explicit route binding
+    /// (`HRC_DEFAULT_GATEWAY`). Unset ⇒ fall back to the single connected
+    /// gateway, else drop (fail-closed, logged).
+    pub default_gateway: Option<String>,
+}
+
+fn load_discord_token() -> Option<String> {
+    if let Ok(path) = std::env::var("HRC_DISCORD_TOKEN_FILE") {
+        let path = shellexpand_home(path.trim());
+        match std::fs::read_to_string(&path) {
+            Ok(tok) if !tok.trim().is_empty() => return Some(tok.trim().to_string()),
+            Ok(_) => tracing::warn!(%path, "HRC_DISCORD_TOKEN_FILE is empty; discord disabled"),
+            Err(err) => {
+                tracing::warn!(%path, %err, "cannot read HRC_DISCORD_TOKEN_FILE; discord disabled")
+            }
+        }
+        return None;
+    }
+    std::env::var("HRC_DISCORD_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Expand a leading `~/` (the token file default lives under the home dir).
+fn shellexpand_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_string(),
+    }
 }
 
 impl Config {
@@ -46,6 +80,11 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(60),
+            discord_token: load_discord_token(),
+            default_gateway: std::env::var("HRC_DEFAULT_GATEWAY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         })
     }
 }
