@@ -11,10 +11,13 @@ RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked
+RUN cargo build --release --locked && mkdir -p /data
 
 FROM scratch
 COPY --from=build /src/target/release/hrc /hrc
+# Scratch has no filesystem — bring the state directory with us so the
+# default HRC_DB=/data/hrc.db works even without a mounted volume.
+COPY --from=build /data /data
 # twilight/reqwest verify TLS via the platform trust store; scratch has none,
 # so ship the Mozilla CA bundle and point the loaders at it.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
