@@ -1,0 +1,2 @@
+# Pinned counterparty for conformance runs (repo@commit, verified 2026-08-09)
+NousResearch/hermes-agent@c9411b7  # v0.20.0 HEAD — relay round-trip PASS
