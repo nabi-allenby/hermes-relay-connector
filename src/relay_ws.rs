@@ -1,11 +1,26 @@
 //! The `/relay` WebSocket endpoint: HMAC bearer auth on the upgrade, then the
-//! per-connection session loop speaking newline-delimited JSON frames.
+//! per-connection session actor speaking newline-delimited JSON frames.
 //!
 //! Auth outcome delivery: the gateway learns rejection from WS close code 4401
 //! (private-use). We therefore ACCEPT the upgrade and immediately close 4401
 //! rather than failing the HTTP upgrade — an HTTP-level reject would surface as
 //! a different exception class in the client and never engage its 4401
 //! cold-start/terminal-revocation logic (`ws_transport.py` `_close_code_of`).
+//!
+//! ## Delivery state machine (contract §3.2)
+//!
+//! Every inbound event for a connected gateway flows through this actor, which
+//! serializes the live-vs-buffered decision (no cross-task races):
+//!
+//! - Before the first `hello`, and while idle-flipped, events buffer durably.
+//! - On `hello`: reply descriptor, then DRAIN — replay the oldest pending
+//!   buffer entry with its `bufferId` and wait for the matching `inbound_ack`
+//!   before sending the next (stop-and-wait keeps in-order, ack-gated,
+//!   exactly-once-observable semantics trivial to reason about).
+//! - When the buffer empties, the flip is cleared (guarded against racing
+//!   appends) and live delivery (no `bufferId`) resumes.
+//! - `going_idle` durably sets the flip FIRST, then acks — after the ack every
+//!   event buffers until the next handshake's drain.
 
 use crate::auth;
 use crate::protocol::{CapabilityDescriptor, ConnectorFrame, GatewayFrame, LineAssembler};
@@ -16,7 +31,6 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// WS close code for unauthorized/revoked upgrades (contract §6.1).
@@ -54,6 +68,191 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, &
     Ok(gateway_id)
 }
 
+/// Per-connection delivery state. All transitions happen inside the session's
+/// single select loop, so live-vs-buffered decisions are serialized.
+struct SessionCtx {
+    state: AppState,
+    gateway_id: String,
+    /// (platform, bot_id) pairs hello'd on this connection; first = default.
+    identities: Vec<(String, String)>,
+    /// First hello seen — drain and delivery are armed only after it.
+    helloed: bool,
+    /// going_idle received on THIS connection: buffer-only until re-handshake.
+    idle_flipped: bool,
+    /// Buffer known-empty and flip clear ⇒ live delivery allowed.
+    live_ok: bool,
+    /// The seq of the buffered delivery currently awaiting its inbound_ack.
+    pending: Option<i64>,
+}
+
+impl SessionCtx {
+    /// Advance the drain: send the oldest pending entry as a buffered delivery
+    /// and wait for its ack; when the buffer empties, clear the flip and go
+    /// live. Stop-and-wait: at most one bufferId in flight.
+    async fn pump(&mut self, out: &mut Vec<ConnectorFrame>) {
+        if !self.helloed || self.idle_flipped || self.pending.is_some() {
+            return;
+        }
+        match self.state.store.next_unacked(&self.gateway_id).await {
+            Ok(Some((seq, event))) => {
+                self.pending = Some(seq);
+                self.live_ok = false;
+                out.push(ConnectorFrame::Inbound {
+                    event,
+                    buffer_id: Some(seq.to_string()),
+                });
+            }
+            Ok(None) => {
+                match self.state.store.clear_flip_if_empty(&self.gateway_id).await {
+                    Ok(true) => self.live_ok = true,
+                    Ok(false) => {
+                        // An append raced the clear; drain the straggler.
+                        Box::pin(self.pump(out)).await;
+                    }
+                    Err(err) => warn!(gateway_id = self.gateway_id, %err, "flip clear failed"),
+                }
+            }
+            Err(err) => warn!(gateway_id = self.gateway_id, %err, "buffer read failed"),
+        }
+    }
+
+    /// Route one inbound event: live when the gateway is drained and serving,
+    /// durably buffered otherwise.
+    async fn deliver(&mut self, event: Value, out: &mut Vec<ConnectorFrame>) {
+        if self.live_ok && !self.idle_flipped && self.pending.is_none() {
+            out.push(ConnectorFrame::Inbound {
+                event,
+                buffer_id: None,
+            });
+            return;
+        }
+        if let Err(err) = self
+            .state
+            .store
+            .append_buffer(&self.gateway_id, &event)
+            .await
+        {
+            warn!(gateway_id = self.gateway_id, %err, "buffer append failed; event dropped");
+            return;
+        }
+        self.pump(out).await;
+    }
+
+    /// Handle one parsed frame from the gateway; push replies onto `out`.
+    async fn handle_frame(&mut self, frame: GatewayFrame, out: &mut Vec<ConnectorFrame>) {
+        match frame {
+            GatewayFrame::Hello {
+                platform,
+                bot_id,
+                command_manifest,
+            } => {
+                debug!(gateway_id = self.gateway_id, platform, bot_id, "hello");
+                if command_manifest.is_some() {
+                    // Consumed by the Discord adapter in R3 (global
+                    // slash-command reconciliation); accepted and ignored.
+                    debug!(
+                        gateway_id = self.gateway_id,
+                        "hello carried a command_manifest (ignored)"
+                    );
+                }
+                if !self.identities.iter().any(|(p, _)| p == &platform) {
+                    self.identities.push((platform.clone(), bot_id));
+                }
+                // One descriptor per hello'd identity; the FIRST resolves the
+                // gateway's handshake() (contract §1 / Phase 1.5 Shape A).
+                out.push(ConnectorFrame::Descriptor {
+                    descriptor: CapabilityDescriptor::echo(&platform),
+                });
+                // A NEW handshake is the §3.2 drain trigger: replay the
+                // backlog ack-gated, then flip back to live.
+                if !self.helloed {
+                    self.helloed = true;
+                    self.pump(out).await;
+                }
+            }
+            GatewayFrame::Outbound {
+                request_id,
+                action,
+                platform,
+                ..
+            } => {
+                let result = execute_echo_action(
+                    &self.state,
+                    &self.gateway_id,
+                    &action,
+                    platform.as_deref(),
+                );
+                out.push(ConnectorFrame::OutboundResult { request_id, result });
+            }
+            GatewayFrame::InboundAck { buffer_id } => match buffer_id.parse::<i64>().ok() {
+                Some(seq) if self.pending == Some(seq) => {
+                    match self.state.store.ack_buffer(&self.gateway_id, seq).await {
+                        Ok(_) => {
+                            self.pending = None;
+                            self.pump(out).await;
+                        }
+                        Err(err) => {
+                            warn!(gateway_id = self.gateway_id, seq, %err, "buffer ack failed")
+                        }
+                    }
+                }
+                _ => {
+                    // Stale/duplicate ack (e.g. from a prior connection) —
+                    // harmless; the cursor only moves on the expected seq.
+                    debug!(
+                        gateway_id = self.gateway_id,
+                        buffer_id, "ignoring unexpected inbound_ack"
+                    );
+                }
+            },
+            GatewayFrame::Interrupt {
+                session_key,
+                reason,
+            } => {
+                // Echo has no running turns to stop; record for assertion.
+                self.state.echo_record(json!({
+                    "kind": "interrupt",
+                    "gateway_id": self.gateway_id,
+                    "session_key": session_key,
+                    "reason": reason,
+                }));
+            }
+            GatewayFrame::GoingIdle {} => {
+                // Contract §3.2: the flip is durable BEFORE the ack — after
+                // going_idle_ack, an event landing here MUST buffer, so the
+                // ack can only follow the committed flip.
+                match self
+                    .state
+                    .store
+                    .set_buffered_only(&self.gateway_id, true)
+                    .await
+                {
+                    Ok(()) => {
+                        self.idle_flipped = true;
+                        self.live_ok = false;
+                        info!(
+                            gateway_id = self.gateway_id,
+                            "going_idle → flipped buffered-only, acking"
+                        );
+                        out.push(ConnectorFrame::GoingIdleAck {});
+                    }
+                    Err(err) => {
+                        // No durable flip ⇒ no ack; the gateway times out and
+                        // proceeds, which the contract tolerates.
+                        warn!(gateway_id = self.gateway_id, %err, "flip write failed; withholding going_idle_ack");
+                    }
+                }
+            }
+            GatewayFrame::Unknown => {
+                debug!(
+                    gateway_id = self.gateway_id,
+                    "ignoring unknown frame type (additive-compat)"
+                );
+            }
+        }
+    }
+}
+
 async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'static str>) {
     let gateway_id = match auth {
         Ok(id) => id,
@@ -69,10 +268,10 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
         }
     };
 
-    // Writer channel: everything leaving this socket goes through one sender so
-    // inbound injection (echo API / future buffer replay) and frame replies
-    // never interleave partial writes.
-    let (tx, mut rx) = mpsc::channel::<SessionCommand>(64);
+    // Command channel: inbound injection (echo API / R3 platform ingress) and
+    // admin closes route through here so every socket write happens in this
+    // one loop.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(64);
     let handle = state.register_session(&gateway_id, tx);
     info!(
         gateway_id,
@@ -80,29 +279,34 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
         "relay session connected"
     );
 
+    let mut ctx = SessionCtx {
+        state: state.clone(),
+        gateway_id: gateway_id.clone(),
+        identities: Vec::new(),
+        helloed: false,
+        idle_flipped: false,
+        live_ok: false,
+        pending: None,
+    };
     let mut assembler = LineAssembler::default();
-    // Identities this gateway hello'd (platform, bot_id); first = default.
-    let mut identities: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<ConnectorFrame> = Vec::new();
 
-    loop {
+    'session: loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
-                Some(SessionCommand::Frame(frame)) => {
-                    if socket.send(Message::Text(frame.to_wire().into())).await.is_err() {
-                        break;
-                    }
-                }
+                Some(SessionCommand::Inbound(event)) => ctx.deliver(event, &mut out).await,
+                Some(SessionCommand::Frame(frame)) => out.push(frame),
                 Some(SessionCommand::Close(code)) => {
                     info!(gateway_id, code, "closing relay session by command");
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame { code, reason: "revoked".into() })))
                         .await;
-                    break;
+                    break 'session;
                 }
-                None => break,
+                None => break 'session,
             },
             msg = socket.recv() => {
-                let Some(Ok(msg)) = msg else { break };
+                let Some(Ok(msg)) = msg else { break 'session };
                 let chunk = match &msg {
                     Message::Text(t) => t.as_str().to_string(),
                     Message::Binary(b) => match std::str::from_utf8(b) {
@@ -112,21 +316,25 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
                             continue;
                         }
                     },
-                    Message::Close(_) => break,
+                    Message::Close(_) => break 'session,
                     // Ping/pong handled by axum.
                     _ => continue,
                 };
                 for line in assembler.push(&chunk) {
-                    if let Some(reply_frames) =
-                        handle_line(&state, &gateway_id, &mut identities, &line).await
-                    {
-                        for frame in reply_frames {
-                            if socket.send(Message::Text(frame.to_wire().into())).await.is_err() {
-                                break;
-                            }
-                        }
+                    match serde_json::from_str::<GatewayFrame>(&line) {
+                        Ok(frame) => ctx.handle_frame(frame, &mut out).await,
+                        Err(err) => warn!(gateway_id, %err, "skipping malformed frame"),
                     }
                 }
+            }
+        }
+        for frame in out.drain(..) {
+            if socket
+                .send(Message::Text(frame.to_wire().into()))
+                .await
+                .is_err()
+            {
+                break 'session;
             }
         }
     }
@@ -139,89 +347,9 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
     );
 }
 
-/// Handle one parsed frame line; returns frames to send back, if any.
-async fn handle_line(
-    state: &AppState,
-    gateway_id: &str,
-    identities: &mut Vec<(String, String)>,
-    line: &str,
-) -> Option<Vec<ConnectorFrame>> {
-    let frame: GatewayFrame = match serde_json::from_str(line) {
-        Ok(f) => f,
-        Err(err) => {
-            warn!(gateway_id, %err, "skipping malformed frame");
-            return None;
-        }
-    };
-    match frame {
-        GatewayFrame::Hello {
-            platform,
-            bot_id,
-            command_manifest,
-        } => {
-            debug!(gateway_id, platform, bot_id, "hello");
-            if command_manifest.is_some() {
-                // Consumed by the Discord adapter in R3 (global slash-command
-                // reconciliation); accepted and ignored until then.
-                debug!(
-                    gateway_id,
-                    "hello carried a command_manifest (ignored in R1)"
-                );
-            }
-            if !identities.iter().any(|(p, _)| p == &platform) {
-                identities.push((platform.clone(), bot_id));
-            }
-            // One descriptor per hello'd identity; the FIRST resolves the
-            // gateway's handshake() (contract §1 / Phase 1.5 Shape A).
-            Some(vec![ConnectorFrame::Descriptor {
-                descriptor: CapabilityDescriptor::echo(&platform),
-            }])
-        }
-        GatewayFrame::Outbound {
-            request_id,
-            action,
-            platform,
-            ..
-        } => {
-            let result = execute_echo_action(state, gateway_id, &action, platform.as_deref());
-            Some(vec![ConnectorFrame::OutboundResult { request_id, result }])
-        }
-        GatewayFrame::InboundAck { buffer_id } => {
-            // R2 wires this to the durable buffer cursor; live deliveries in R1
-            // never carry a bufferId, so an ack here is unexpected but harmless.
-            debug!(gateway_id, buffer_id, "inbound_ack (buffer lands in R2)");
-            None
-        }
-        GatewayFrame::Interrupt {
-            session_key,
-            reason,
-        } => {
-            // Echo has no running turns to stop; record it for test assertion.
-            state.echo_record(json!({
-                "kind": "interrupt",
-                "gateway_id": gateway_id,
-                "session_key": session_key,
-                "reason": reason,
-            }));
-            None
-        }
-        GatewayFrame::GoingIdle {} => {
-            // Contract §3.2: ack the buffered-only flip. The durable flip
-            // itself lands with the R2 buffer; acking is still correct here
-            // because R1 has no live platform traffic to lose.
-            info!(gateway_id, "going_idle → ack");
-            Some(vec![ConnectorFrame::GoingIdleAck {}])
-        }
-        GatewayFrame::Unknown => {
-            debug!(gateway_id, "ignoring unknown frame type (additive-compat)");
-            None
-        }
-    }
-}
-
-/// The echo platform's outbound executor: succeed on the legacy op set, record
-/// everything for test assertion, and shape results exactly as the contract §4
-/// table specifies.
+/// The echo platform's outbound executor: succeed on the advertised op set,
+/// record everything for test assertion, and shape results exactly as the
+/// contract §4 table specifies.
 fn execute_echo_action(
     state: &AppState,
     gateway_id: &str,

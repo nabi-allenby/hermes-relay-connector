@@ -11,9 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-/// Commands the session's writer task consumes.
+/// Commands the session actor consumes.
 #[derive(Debug)]
 pub enum SessionCommand {
+    /// An inbound event to route (live or durably buffered — the actor's
+    /// delivery state machine decides; see relay_ws.rs).
+    Inbound(Value),
     Frame(ConnectorFrame),
     /// Close the socket with this WS close code (4401 for revocation).
     Close(u16),
@@ -42,6 +45,9 @@ struct Inner {
     /// assertion via GET /echo/outbox.
     echo_outbox: Mutex<Vec<Value>>,
     echo_msg_counter: AtomicU64,
+    /// Wake-poke cooldown stamps (contract §3.3: one poke per cooldown window
+    /// per instance, in-memory — a restart re-poking once is harmless).
+    wake_stamps: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl AppState {
@@ -54,6 +60,7 @@ impl AppState {
                 session_counter: AtomicU64::new(1),
                 echo_outbox: Mutex::new(Vec::new()),
                 echo_msg_counter: AtomicU64::new(1),
+                wake_stamps: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -142,5 +149,21 @@ impl AppState {
             "echo-msg-{}",
             self.inner.echo_msg_counter.fetch_add(1, Ordering::Relaxed)
         )
+    }
+
+    // ── wake poke (contract §3.3) ────────────────────────────────────────
+
+    /// Check-and-stamp the per-instance poke cooldown. Returns true when a
+    /// poke is allowed now (and records it as sent).
+    pub fn wake_poke_allowed(&self, gateway_id: &str, cooldown: std::time::Duration) -> bool {
+        let mut stamps = self.inner.wake_stamps.lock().expect("wake lock");
+        let now = std::time::Instant::now();
+        match stamps.get(gateway_id) {
+            Some(last) if now.duration_since(*last) < cooldown => false,
+            _ => {
+                stamps.insert(gateway_id.to_string(), now);
+                true
+            }
+        }
     }
 }

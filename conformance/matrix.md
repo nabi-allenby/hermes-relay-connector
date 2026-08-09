@@ -38,7 +38,7 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 
 | Req | Source | Status |
 | --- | --- | --- |
-| `inbound {event, bufferId?}`; live delivery has NO bufferId; bufferId ⇒ buffered replay requiring `inbound_ack` | contract §3.2 | ✅ live path (echo API); buffered path ⏳ R2 |
+| `inbound {event, bufferId?}`; live delivery has NO bufferId; bufferId ⇒ buffered replay requiring `inbound_ack` | contract §3.2 | ✅ both paths (R2): live when drained, seq-as-bufferId when buffered; probe + buffer_flow tests |
 | MessageEvent wire form: always-present SessionSource keys (platform, chat_id, chat_type, chat_name, user_id, user_name, thread_id, chat_topic) | contract §3 table, `_event_from_wire` | ✅ probe parses via the real `_event_from_wire`; Rust test asserts key presence |
 | Discord `scope_id` (guild) discriminator — the #1 session-collision risk | contract §3 | ⏳ R3 (echo platform is dm-only) |
 | `interrupt_inbound`, `passthrough_forward`, `context`/`context_error`, `prompt_response`, `reply_to` enrichment | contract §3/§5 | ⏳ R3+ (post-gate for passthrough/prompt) |
@@ -56,9 +56,9 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 
 | Req | Source | Status |
 | --- | --- | --- |
-| `going_idle` → `going_idle_ack` (gateway stays serving until ack) | §3.2 | ✅ acked; durable buffered-only flip ⏳ R2 |
-| Durable per-instance buffer, in-order ack-gated replay on reconnect handshake, exactly-once-observable | §3.2 | ⏳ **R2 (the hard 20%)** |
-| `wakeUrl` stored at enroll/provision; payload-free GET poke on first buffered event; per-instance cooldown; best-effort | §3.3 | ⏳ R2 (wakeUrl stored ✅, poke pending) |
+| `going_idle` → `going_idle_ack` (gateway stays serving until ack) | §3.2 | ✅ (R2) flip is written durably BEFORE the ack; post-ack events buffer (probe + `going_idle_flips_to_buffered_until_rehandshake`) |
+| Durable per-instance buffer, in-order ack-gated replay on reconnect handshake, exactly-once-observable | §3.2 | ✅ (R2) SQLite `buffer_entries` + never-resetting per-gateway seq; stop-and-wait drain in the session actor; survives connector restart incl. mid-replay; proptest over randomized op/crash sequences |
+| `wakeUrl` stored at enroll/provision; payload-free GET poke on first buffered event; per-instance cooldown; best-effort | §3.3 | ✅ (R2) poke on first buffered event while disconnected; `HRC_WAKE_COOLDOWN_SECS` cooldown; failures swallowed (`wake_poke_fires_once_per_cooldown_window`) |
 
 ## Enroll / provision / revocation
 
@@ -83,3 +83,18 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
   conversation turn end to end — injected inbound → typing indicator +
   onboarding send + LLM-generated reply (OpenRouter) back through the relay,
   with the session visible in the Hermes desktop app. R1 exit criterion met.
+
+## R2 verification runs (2026-08-09)
+
+- `cargo test`: 32/32 — incl. 5 buffer integration flows (in-order exactly-once
+  replay, unacked-tail redelivery, going_idle flip, connector-crash mid-replay,
+  wake-poke cooldown) and a 64-case proptest over randomized
+  append/ack/crash sequences with cursor-integrity assertions.
+- The proptest caught a real pre-fix bug: seq derived from MAX(seq)+1 reused
+  ids after a full drain, letting a stale duplicate ack delete a NEW entry.
+  Fixed with a durable, never-resetting per-gateway `next_seq` counter.
+- `conformance/run.sh` vs pinned NousResearch/hermes-agent@244d296: **25/25**,
+  now including probe-B5 semantics with the REAL client: flip honored (no live
+  delivery post-ack), backlog replayed in order on the new handshake, the real
+  transport's auto-`inbound_ack`s advanced the cursor, third connection saw no
+  redelivery.

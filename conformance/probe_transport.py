@@ -126,14 +126,71 @@ async def main() -> int:
     acked = await t.go_idle(timeout_s=5)
     check("going_idle acked", acked is True)
 
+    # ── §3.2 buffered flip + ack-gated replay (probe B5, real client) ────
+    # After the ack, events must buffer durably instead of reaching the
+    # still-open socket.
+    http(
+        "POST",
+        "/echo/inbound",
+        {"gatewayId": "gw-conformance", "chatId": "chat-A", "text": "buffered-1"},
+        bearer=ADMIN,
+    )
+    http(
+        "POST",
+        "/echo/inbound",
+        {"gatewayId": "gw-conformance", "chatId": "chat-A", "text": "buffered-2"},
+        bearer=ADMIN,
+    )
+    await asyncio.sleep(0.5)
+    check("flipped ⇒ no live delivery on the old socket", inbox.empty())
+    await t.disconnect()
+
+    # Reconnect (the drain trigger): the REAL transport receives the backlog
+    # in order and auto-acks each bufferId (`_send_inbound_ack`).
+    inbox3: asyncio.Queue = asyncio.Queue()
+    t3 = WebSocketRelayTransport(
+        BASE, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret=secret
+    )
+
+    async def on_inbound3(event):
+        await inbox3.put(event)
+
+    t3.set_inbound_handler(on_inbound3)
+    await t3.connect()
+    await t3.handshake()
+    replay1 = await asyncio.wait_for(inbox3.get(), timeout=5)
+    replay2 = await asyncio.wait_for(inbox3.get(), timeout=5)
+    check(
+        "backlog replays in order on the new handshake",
+        (replay1.text, replay2.text) == ("buffered-1", "buffered-2"),
+    )
+    await asyncio.sleep(0.5)  # let the client's inbound_acks flush
+    await t3.disconnect()
+
+    # A third connection proves the real client's acks advanced our cursor:
+    # nothing redelivers (exactly-once observable).
+    inbox4: asyncio.Queue = asyncio.Queue()
+    t4 = WebSocketRelayTransport(
+        BASE, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret=secret
+    )
+
+    async def on_inbound4(event):
+        await inbox4.put(event)
+
+    t4.set_inbound_handler(on_inbound4)
+    await t4.connect()
+    await t4.handshake()
+    await asyncio.sleep(1.0)
+    check("acked backlog never redelivers", inbox4.empty())
+
     # ── revocation: post-handshake 4401 is terminal (§3 / Unit 7d-B) ─────
     http("POST", "/admin/v1/instances/gw-conformance/revoke", {}, bearer=ADMIN)
     for _ in range(50):
-        if t.auth_revoked:
+        if t4.auth_revoked:
             break
         await asyncio.sleep(0.1)
-    check("post-handshake 4401 latches auth_revoked (terminal)", t.auth_revoked)
-    await t.disconnect()
+    check("post-handshake 4401 latches auth_revoked (terminal)", t4.auth_revoked)
+    await t4.disconnect()
 
     # ── pre-handshake 4401 stays retryable (cold-start race, not revocation) ──
     t2 = WebSocketRelayTransport(

@@ -31,6 +31,9 @@ pub struct GatewayRecord {
     pub wake_url: Option<String>,
     pub display_name: Option<String>,
     pub revoked: bool,
+    /// Contract §3.2: live delivery is stopped and inbound buffers durably
+    /// until the drain on the next handshake completes.
+    pub buffered_only: bool,
 }
 
 #[derive(Clone)]
@@ -104,11 +107,41 @@ impl Store {
                 route_keys  TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (gateway_id, platform)
             );
+            CREATE TABLE IF NOT EXISTS buffer_entries (
+                gateway_id  TEXT NOT NULL,
+                seq         INTEGER NOT NULL,
+                event       TEXT NOT NULL,
+                created_at  INTEGER NOT NULL,
+                PRIMARY KEY (gateway_id, seq)
+            );
             "#,
         )
         .execute(&self.pool)
         .await
         .context("running migrations")?;
+        // Additive columns for pre-R2 databases; a duplicate-column error means
+        // they already exist (SQLite has no ADD COLUMN IF NOT EXISTS).
+        let _ =
+            sqlx::query("ALTER TABLE gateways ADD COLUMN buffered_only INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await;
+        // next_seq is the monotonic bufferId source. It NEVER resets — deriving
+        // seq from MAX(seq)+1 over live rows would reuse ids once the buffer
+        // fully drains, and a stale duplicate ack could then delete a NEW
+        // undelivered entry (found by the buffer property test). Backfill from
+        // existing rows for databases created before the column existed.
+        let _ = sqlx::query("ALTER TABLE gateways ADD COLUMN next_seq INTEGER NOT NULL DEFAULT 0")
+            .execute(&self.pool)
+            .await;
+        sqlx::query(
+            "UPDATE gateways SET next_seq = (
+                 SELECT COALESCE(MAX(seq), 0) FROM buffer_entries
+                 WHERE buffer_entries.gateway_id = gateways.gateway_id
+             ) WHERE next_seq = 0",
+        )
+        .execute(&self.pool)
+        .await
+        .context("backfilling next_seq")?;
         Ok(())
     }
 
@@ -201,7 +234,7 @@ impl Store {
 
     pub async fn get_gateway(&self, gateway_id: &str) -> Result<Option<GatewayRecord>> {
         let row = sqlx::query(
-            "SELECT gateway_id, tenant, secrets, delivery_key, instance_id, wake_url, display_name, revoked
+            "SELECT gateway_id, tenant, secrets, delivery_key, instance_id, wake_url, display_name, revoked, buffered_only
              FROM gateways WHERE gateway_id = ?",
         )
         .bind(gateway_id)
@@ -218,6 +251,7 @@ impl Store {
                 wake_url: r.get("wake_url"),
                 display_name: r.get("display_name"),
                 revoked: r.get::<i64, _>("revoked") != 0,
+                buffered_only: r.get::<i64, _>("buffered_only") != 0,
             })
         })
         .transpose()
@@ -281,6 +315,113 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    // ── durable delivery-leg buffer (contract §3.2) ──────────────────────
+    //
+    // Ack-gated, in-order, exactly-once-observable across BOTH gateway and
+    // connector restarts. An entry exists until the gateway's `inbound_ack`
+    // for its seq lands; the unacked tail redelivers on the next handshake
+    // (honest at-least-once on the ambiguous delivered-but-unacked case).
+    // seq is per-gateway monotonic and doubles as the wire `bufferId`.
+
+    /// Durably append an inbound event for a gateway. Returns
+    /// `(seq, was_empty)` — `was_empty` is true when this is the FIRST pending
+    /// entry, which is the wake-poke trigger (§3.3).
+    pub async fn append_buffer(
+        &self,
+        gateway_id: &str,
+        event: &serde_json::Value,
+    ) -> Result<(i64, bool)> {
+        let count: i64 = self.buffer_len(gateway_id).await?;
+        // Atomically claim the next id from the never-resetting per-gateway
+        // counter (NOT MAX(seq)+1 — draining would reuse ids and expose the
+        // buffer to stale-ack deletion of new entries).
+        let row = sqlx::query(
+            "UPDATE gateways SET next_seq = next_seq + 1 WHERE gateway_id = ? RETURNING next_seq",
+        )
+        .bind(gateway_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let seq: i64 = row
+            .map(|r| r.get("next_seq"))
+            .context("append_buffer for unknown gateway")?;
+        sqlx::query(
+            "INSERT INTO buffer_entries (gateway_id, seq, event, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(gateway_id)
+        .bind(seq)
+        .bind(serde_json::to_string(event)?)
+        .bind(now_unix() as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok((seq, count == 0))
+    }
+
+    /// The oldest pending entry (the replay cursor), or None when drained.
+    pub async fn next_unacked(&self, gateway_id: &str) -> Result<Option<(i64, serde_json::Value)>> {
+        let row = sqlx::query(
+            "SELECT seq, event FROM buffer_entries WHERE gateway_id = ? ORDER BY seq LIMIT 1",
+        )
+        .bind(gateway_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| -> Result<(i64, serde_json::Value)> {
+            Ok((
+                r.get("seq"),
+                serde_json::from_str(&r.get::<String, _>("event"))
+                    .context("corrupt buffer event")?,
+            ))
+        })
+        .transpose()
+    }
+
+    /// Durably ack (delete) one entry. Returns false when the seq wasn't
+    /// pending — a duplicate/stale ack, which is harmless and ignored.
+    pub async fn ack_buffer(&self, gateway_id: &str, seq: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM buffer_entries WHERE gateway_id = ? AND seq = ?")
+            .bind(gateway_id)
+            .bind(seq)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn buffer_len(&self, gateway_id: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM buffer_entries WHERE gateway_id = ?")
+            .bind(gateway_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get("n"))
+    }
+
+    /// Flip live delivery off (going_idle) or back on. The going_idle_ack MUST
+    /// be sent only after this write returns — the flip is durable first.
+    pub async fn set_buffered_only(&self, gateway_id: &str, flipped: bool) -> Result<()> {
+        sqlx::query("UPDATE gateways SET buffered_only = ?, updated_at = ? WHERE gateway_id = ?")
+            .bind(flipped as i64)
+            .bind(now_unix() as i64)
+            .bind(gateway_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear the buffered-only flip iff the buffer is fully drained, in one
+    /// statement so a concurrent append can't be stranded behind a cleared
+    /// flip. Returns true when the flip is now clear.
+    pub async fn clear_flip_if_empty(&self, gateway_id: &str) -> Result<bool> {
+        sqlx::query(
+            "UPDATE gateways SET buffered_only = 0, updated_at = ?
+             WHERE gateway_id = ?
+               AND NOT EXISTS (SELECT 1 FROM buffer_entries WHERE gateway_id = ?)",
+        )
+        .bind(now_unix() as i64)
+        .bind(gateway_id)
+        .bind(gateway_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(self.buffer_len(gateway_id).await? == 0)
     }
 
     /// Revoke a gateway: its secrets stop verifying (upgrade → close 4401) and,
@@ -369,5 +510,102 @@ mod tests {
         assert_eq!(rec.instance_id.as_deref(), Some("inst-1"));
         assert_eq!(rec.wake_url.as_deref(), Some("http://wake"));
         assert_eq!(rec.display_name, None);
+    }
+
+    #[tokio::test]
+    async fn buffer_append_drain_ack_cursor() {
+        let s = mem_store().await;
+        s.register_gateway("gw1", "t1").await.unwrap();
+
+        let (s1, first) = s
+            .append_buffer("gw1", &serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        let (s2, second) = s
+            .append_buffer("gw1", &serde_json::json!({"n": 2}))
+            .await
+            .unwrap();
+        assert_eq!((s1, s2), (1, 2), "per-gateway monotonic seq");
+        assert!(first, "first append reports was_empty (wake trigger)");
+        assert!(!second);
+
+        // Cursor is the oldest pending entry; acking advances it.
+        let (seq, ev) = s.next_unacked("gw1").await.unwrap().unwrap();
+        assert_eq!((seq, ev["n"].as_i64().unwrap()), (1, 1));
+        assert!(s.ack_buffer("gw1", 1).await.unwrap());
+        let (seq, ev) = s.next_unacked("gw1").await.unwrap().unwrap();
+        assert_eq!((seq, ev["n"].as_i64().unwrap()), (2, 2));
+
+        // Duplicate/stale acks are harmless no-ops; acked entries never return.
+        assert!(!s.ack_buffer("gw1", 1).await.unwrap());
+        assert!(s.ack_buffer("gw1", 2).await.unwrap());
+        assert!(s.next_unacked("gw1").await.unwrap().is_none());
+
+        // Per-gateway isolation.
+        s.register_gateway("gw2", "t1").await.unwrap();
+        let (seq, _) = s
+            .append_buffer("gw2", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(seq, 1);
+        assert_eq!(s.buffer_len("gw1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn flip_semantics_and_guarded_clear() {
+        let s = mem_store().await;
+        s.register_gateway("gw1", "t1").await.unwrap();
+        assert!(!s.get_gateway("gw1").await.unwrap().unwrap().buffered_only);
+
+        s.set_buffered_only("gw1", true).await.unwrap();
+        assert!(s.get_gateway("gw1").await.unwrap().unwrap().buffered_only);
+
+        // A pending entry blocks the clear (drain isn't done).
+        s.append_buffer("gw1", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!s.clear_flip_if_empty("gw1").await.unwrap());
+        assert!(s.get_gateway("gw1").await.unwrap().unwrap().buffered_only);
+
+        s.ack_buffer("gw1", 1).await.unwrap();
+        assert!(s.clear_flip_if_empty("gw1").await.unwrap());
+        assert!(!s.get_gateway("gw1").await.unwrap().unwrap().buffered_only);
+    }
+
+    #[tokio::test]
+    async fn buffer_survives_reopen() {
+        // The G-AC obligation: buffered messages survive a connector restart.
+        let dir = std::env::temp_dir().join(format!("hrc-test-{}", random_hex_32()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db").to_string_lossy().to_string();
+
+        {
+            let s = Store::open(&db).await.unwrap();
+            s.register_gateway("gw1", "t1").await.unwrap();
+            s.set_buffered_only("gw1", true).await.unwrap();
+            for n in 1..=3 {
+                s.append_buffer("gw1", &serde_json::json!({"n": n}))
+                    .await
+                    .unwrap();
+            }
+            s.ack_buffer("gw1", 1).await.unwrap();
+        } // pool dropped = restart
+
+        let s = Store::open(&db).await.unwrap();
+        assert!(s.get_gateway("gw1").await.unwrap().unwrap().buffered_only);
+        assert_eq!(s.buffer_len("gw1").await.unwrap(), 2);
+        let (seq, ev) = s.next_unacked("gw1").await.unwrap().unwrap();
+        assert_eq!(
+            (seq, ev["n"].as_i64().unwrap()),
+            (2, 2),
+            "acked entry stays acked across restart"
+        );
+        // New appends continue the seq space (no reuse of acked ids).
+        let (seq, _) = s
+            .append_buffer("gw1", &serde_json::json!({"n": 4}))
+            .await
+            .unwrap();
+        assert_eq!(seq, 4);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
