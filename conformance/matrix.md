@@ -114,3 +114,23 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
   channel bound via `/admin/v1/routes` routed to it while DMs stayed on the
   default gateway. Outbox evidence: agent 2 stored "goldfinger" in its memory;
   agent 1, asked in the DM, had no knowledge of it. No cross-talk.
+
+## R4 / G-AC verification runs (2026-08-10) — ALL FIVE GATE CRITERIA LIVE
+
+1. **Enrollment + connected-idle**: unmodified gateways (desktop-managed and
+   headless `HERMES_HOME` recipe) enrolled and reached connected-idle. ✅
+2. **Real multi-turn Discord conversation**: DM + @mention server channel;
+   streamed replies via message edits (send + 15 growing edits observed,
+   segment rollover at the 2000-char descriptor bound after the connector-side
+   chunking fix); typing indicators; inbound image attachment localized and
+   described by the agent. Debug notes: streaming required flipping BOTH
+   `streaming.enabled` and the `display.platforms.discord.streaming` override
+   (gateway-side config, relay-transparent by design). ✅
+3. **Offline buffering on real Discord**: gateway stopped; 3 DMs buffered
+   durably (seq 4-6); wake poke fired; stub restarted the gateway after a 20s
+   simulated autostart; in-order exactly-once replay; agent answered all
+   three. (Connector-restart-in-window durability proven in the R2 run.) ✅
+4. **Two gateways, one bot**: per-chat routing via /admin/v1/routes;
+   agent 2 memorized state agent 1 provably never saw. No cross-talk. ✅
+5. **Revocation**: live 4401 close + terminal client latch
+   ("relay_disabled", zero reconnect attempts). ✅
