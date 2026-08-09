@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+      - name: Check out pinned hermes-agent counterparty
+        run: |
+          PIN=$(grep -o 'NousResearch/hermes-agent@[a-f0-9]*' conformance/HERMES_PIN)
+          REPO=${PIN%@*}; COMMIT=${PIN#*@}
+          git clone --filter=blob:none "https://github.com/$REPO.git" /tmp/hermes-agent
+          git -C /tmp/hermes-agent checkout "$COMMIT"
+      - name: Run conformance suite
+        run: HERMES_CHECKOUT=/tmp/hermes-agent ./conformance/run.sh
