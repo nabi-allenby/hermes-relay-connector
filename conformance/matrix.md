@@ -1,7 +1,77 @@
-# Relay contract requirements matrix (seed)
-Populated in R0 from docs/relay-connector-contract.md + gateway/relay/ source.
-Verified entries so far (2026-08-09 live session): newline-delimited JSON framing;
-frame set (hello/outbound/inbound_ack/interrupt ⇄ descriptor/inbound/outbound_result/
-interrupt_inbound/going_idle_ack); HMAC bearer = base64(gateway_id:exp:hmac_hex),
-rotation verify list, 4401 semantics; CapabilityDescriptor 9 required fields +
-fail-open legacy op set. See docs/DESIGN.md §3.
+# Relay contract requirements matrix
+
+Sources: `docs/relay-connector-contract.md` + `gateway/relay/` at the pinned
+counterparty (`conformance/HERMES_PIN`). Verification = the check runs in
+`conformance/probe_transport.py` (real pinned transport) and/or
+`tests/echo_flow.rs` (socket-level fake gateway). Legend: ✅ implemented+tested
+in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
+
+## Framing & transport
+
+| Req | Source | Status |
+| --- | --- | --- |
+| Newline-delimited JSON over WS text; every frame ends `\n` (a frame without it is held forever by the gateway reader) | ws_transport.py `_send`/`_read_loop` | ✅ `ConnectorFrame::to_wire`, probe end-to-end |
+| Reader tolerates partial lines and multiple frames per WS message | ws_transport.py `_read_loop` | ✅ `LineAssembler` + combined-frame test |
+| Unknown frame types ignored (additive-only evolution) | contract §9 | ✅ `GatewayFrame::Unknown` |
+| Malformed frame skipped, never closes the socket | ws_transport `_handle_frame` posture | ✅ `handle_line` warn+skip |
+
+## Upgrade auth (contract §6.1, auth.py)
+
+| Req | Source | Status |
+| --- | --- | --- |
+| Bearer token = `base64url_unpadded(payload:exp:sig)`, `sig = HMAC_SHA256("{payload}:{exp}", secret)` hex, `payload = gateway_id` | auth.py `make_token`/`make_upgrade_token` | ✅ cross-language vectors in `src/auth.rs` (generated from pinned auth.py, fixed clock) |
+| Right-split parse (payload may contain colons); exp=0 never expires; expired rejected | auth.py `verify_token` | ✅ vector tests |
+| Multi-secret rotation verify list indexed by peeked gateway_id; constant-time compare | auth.py `verify_signature` | ✅ rotation depth 2, newest first; `secret_rotation_keeps_prior_secret_verifying` |
+| Reject upgrade with WS close **4401** (accept-then-close so the client sees the close code, not an HTTP error) | ws_transport `_RELAY_UNAUTHORIZED_CLOSE_CODE` | ✅ probe: pre-handshake 4401 retryable, post-handshake 4401 latches `auth_revoked` |
+| Inbound delivery HTTP signature (`x-relay-timestamp`/`x-relay-signature`) | auth.py `verify_delivery_signature` | ⏳ retained-for-forward-compat upstream, no longer used for inbound (contract §3 note); delivery key minted+returned, signing unimplemented |
+
+## Handshake (contract §1–§2)
+
+| Req | Source | Status |
+| --- | --- | --- |
+| One `hello {platform, botId}` per fronted identity; one `descriptor` reply per hello; FIRST resolves gateway `handshake()` | ws_transport Shape A | ✅ per-hello descriptor; multi-hello accumulates identities |
+| CapabilityDescriptor: 9 required fields + additive optionals | descriptor.py | ✅ echo descriptor, field-presence tests both sides |
+| `supported_ops` discovery: empty fail-opens to legacy set; new ops only when advertised | descriptor.py `supports_op` | ✅ advertise explicitly incl. `get_chat_info`; probe asserts `send_media` NOT assumed |
+| `hello.command_manifest` (Discord slash commands) | contract §4 Phase 4 | ⏳ R3 (accepted + ignored now) |
+
+## Inbound (contract §3)
+
+| Req | Source | Status |
+| --- | --- | --- |
+| `inbound {event, bufferId?}`; live delivery has NO bufferId; bufferId ⇒ buffered replay requiring `inbound_ack` | contract §3.2 | ✅ live path (echo API); buffered path ⏳ R2 |
+| MessageEvent wire form: always-present SessionSource keys (platform, chat_id, chat_type, chat_name, user_id, user_name, thread_id, chat_topic) | contract §3 table, `_event_from_wire` | ✅ probe parses via the real `_event_from_wire`; Rust test asserts key presence |
+| Discord `scope_id` (guild) discriminator — the #1 session-collision risk | contract §3 | ⏳ R3 (echo platform is dm-only) |
+| `interrupt_inbound`, `passthrough_forward`, `context`/`context_error`, `prompt_response`, `reply_to` enrichment | contract §3/§5 | ⏳ R3+ (post-gate for passthrough/prompt) |
+
+## Outbound (contract §4)
+
+| Req | Source | Status |
+| --- | --- | --- |
+| `outbound {requestId, action}` → `outbound_result {requestId, result}`; per-frame `platform`/`botId` egress tags accepted | ws_transport `_request_response` | ✅ probe: send/edit/typing round-trip through the real blocking futures |
+| Result shapes: send/follow_up `{success, message_id?}`, edit/typing `{success}`, get_chat_info `{chat_info:{name,type}}` | contract §4 table + `get_chat_info` unwrap | ✅ |
+| Unsupported op → structured `{success:false, error}` (never a dropped request) | §4 posture | ✅ |
+| send_media / prompt / react / thread_create / thread_rename / media re-host | contract §4 | ⏳ post-gate (correctly not advertised) |
+
+## Scale-to-zero primitives (contract §3.2–§3.4)
+
+| Req | Source | Status |
+| --- | --- | --- |
+| `going_idle` → `going_idle_ack` (gateway stays serving until ack) | §3.2 | ✅ acked; durable buffered-only flip ⏳ R2 |
+| Durable per-instance buffer, in-order ack-gated replay on reconnect handshake, exactly-once-observable | §3.2 | ⏳ **R2 (the hard 20%)** |
+| `wakeUrl` stored at enroll/provision; payload-free GET poke on first buffered event; per-instance cooldown; best-effort | §3.3 | ⏳ R2 (wakeUrl stored ✅, poke pending) |
+
+## Enroll / provision / revocation
+
+| Req | Source | Status |
+| --- | --- | --- |
+| `POST /relay/enroll {enrollmentToken, gatewayId}` → `{secret, deliveryKey, tenant, gatewayId}`; 403 + `{error}` on bad token; single-use | gateway_enroll.py `_post_enroll` | ✅ probe uses the exact CLI wire shape |
+| Caller-identity bearer (Nous Portal / OIDC) introspected to tenant | §6.1 | ⚠ R1: single-tenant mode — the single-use enrollment token is the proof; identity bearer accepted, not introspected. Real OIDC post-gate. |
+| `POST /relay/provision` body incl. routeKeys/instanceId/wakeUrl/displayName → same response + `routeKeys`; re-provision per boot rotates secret within verify window | `_post_provision`, `self_provision_relay` | ✅ mechanics; ⚠ auth is pre-shared `HERMOD_PROVISION_TOKEN` (disabled when unset), not NAS/OIDC |
+| Deprovision/revoke: secrets stop verifying AND live sockets close 4401; post-handshake 4401 = terminal client-side | contract §3 opt-out, Unit 7d-B | ✅ probe observed the pinned client latch + stop reconnecting |
+| `POST /relay/policy`, `/manage/*` management plane | contract §7 | ⏳ post-gate (fail-soft on the gateway: absence never blocks boot) |
+
+## R1 verification runs (2026-08-09)
+
+- `cargo test`: 23/23 (unit + socket integration).
+- `conformance/run.sh` vs pinned NousResearch/hermes-agent@c9411b7: **22/22**,
+  including the pinned transport's own terminal-revocation log line.
