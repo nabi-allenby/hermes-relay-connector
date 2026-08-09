@@ -1,4 +1,5 @@
-//! Hermod — an open-source connector for Hermes Relay.
+//! hermes-relay-connector — a community-built, open-source connector for
+//! Hermes Relay. Not affiliated with Nous Research or the Hermes project.
 //!
 //! Implements the connector side of `relay-connector-contract.md`
 //! (CONTRACT_VERSION 1) from NousResearch/hermes-agent, against the pinned

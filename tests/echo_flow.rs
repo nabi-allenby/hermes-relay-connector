@@ -21,14 +21,14 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
-        let cfg = hermod::config::Config {
+        let cfg = hermes_relay_connector::config::Config {
             listen: "127.0.0.1:0".into(),
             db_path: ":memory:".into(),
             admin_token: ADMIN_TOKEN.into(),
             provision_token: Some("test-provision-token".into()),
             tenant: "test-tenant".into(),
         };
-        let (_state, router) = hermod::build(cfg).await.expect("build app");
+        let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -134,7 +134,12 @@ impl FakeGateway {
 }
 
 fn upgrade_token(gateway_id: &str, secret: &str) -> String {
-    hermod::auth::make_token(gateway_id, secret, 300, hermod::store::now_unix())
+    hermes_relay_connector::auth::make_token(
+        gateway_id,
+        secret,
+        300,
+        hermes_relay_connector::store::now_unix(),
+    )
 }
 
 #[tokio::test]

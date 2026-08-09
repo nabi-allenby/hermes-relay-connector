@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Conformance probe: drive the REAL pinned hermes-agent relay transport
 (`gateway.relay.ws_transport.WebSocketRelayTransport`) against a running
-Hermod and assert the R1 obligations end to end.
+hermes-relay-connector and assert the R1 obligations end to end.
 
 The pinned counterparty commit lives in `conformance/HERMES_PIN`; the checkout
 must be on PYTHONPATH. Run via `conformance/run.sh` (needs python 3.10+ with
@@ -20,15 +20,15 @@ import os
 import sys
 import urllib.request
 
-HERMOD = os.environ.get("HERMOD_URL", "http://127.0.0.1:8420").rstrip("/")
-ADMIN = os.environ["HERMOD_ADMIN_TOKEN"]
+BASE = os.environ.get("HRC_URL", "http://127.0.0.1:8420").rstrip("/")
+ADMIN = os.environ["HRC_ADMIN_TOKEN"]
 
 RESULTS: list[bool] = []
 
 
 def http(method: str, path: str, body=None, bearer=None):
     req = urllib.request.Request(
-        HERMOD + path,
+        BASE + path,
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={
@@ -65,7 +65,7 @@ async def main() -> int:
     # ── handshake over the real transport ────────────────────────────────
     inbox: asyncio.Queue = asyncio.Queue()
     t = WebSocketRelayTransport(
-        HERMOD, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret=secret
+        BASE, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret=secret
     )
 
     async def on_inbound(event):
@@ -137,7 +137,7 @@ async def main() -> int:
 
     # ── pre-handshake 4401 stays retryable (cold-start race, not revocation) ──
     t2 = WebSocketRelayTransport(
-        HERMOD, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret="wrong-secret"
+        BASE, "echo", "bot-1", gateway_id="gw-conformance", upgrade_secret="wrong-secret"
     )
     rejected = False
     try:

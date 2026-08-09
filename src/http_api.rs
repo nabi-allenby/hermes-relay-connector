@@ -140,7 +140,7 @@ struct ProvisionBody {
 
 /// `POST /relay/provision` — runtime self-provision (no enrollment token).
 /// Upstream authenticates the caller-identity bearer against NAS/OIDC; R1
-/// accepts a pre-shared `HERMOD_PROVISION_TOKEN` instead and is disabled when
+/// accepts a pre-shared `HRC_PROVISION_TOKEN` instead and is disabled when
 /// none is configured. Repeat provisions rotate the secret (the gateway
 /// re-provisions every boot; the rotation window keeps a still-connected prior
 /// instance verifying).
@@ -152,7 +152,7 @@ async fn relay_provision(
     let Some(expected) = state.cfg.provision_token.as_deref() else {
         return error_response(
             StatusCode::FORBIDDEN,
-            "provisioning disabled (set HERMOD_PROVISION_TOKEN to enable)",
+            "provisioning disabled (set HRC_PROVISION_TOKEN to enable)",
         );
     };
     if !check_static_token(&headers, expected) {
