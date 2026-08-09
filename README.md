@@ -14,3 +14,33 @@ Implements the connector side of `relay-connector-contract.md` (CONTRACT_VERSION
 - One shared Discord bot fronts many agents.
 
 Rust · single static binary · SQLite state · Apache-2.0
+
+## Status: R1 (echo connector)
+
+The relay protocol core is implemented and conformance-tested against the
+pinned Hermes gateway: HMAC bearer auth with secret rotation, the
+hello→descriptor handshake, live inbound delivery, the legacy outbound op set,
+`going_idle` ack, enrollment/provision, and 4401 revocation semantics.
+Durable buffering + wake (R2) and the Discord adapter (R3) are next — see the
+[milestones](docs/DESIGN.md#5-milestones-each-ends-with-a-running-artifact-and-a-tagged-pre-release).
+
+```bash
+export HERMOD_ADMIN_TOKEN=$(openssl rand -hex 32)
+cargo run
+```
+
+Then mint a single-use enrollment token and enroll a gateway:
+
+```bash
+curl -s -X POST localhost:8420/admin/v1/enroll-tokens -H "Authorization: Bearer $HERMOD_ADMIN_TOKEN"
+```
+
+```bash
+hermes gateway enroll --connector-url http://localhost:8420 --token <token>
+```
+
+Conformance against the pinned counterparty (`conformance/HERMES_PIN`):
+
+```bash
+HERMES_CHECKOUT=/path/to/hermes-agent ./conformance/run.sh
+```
