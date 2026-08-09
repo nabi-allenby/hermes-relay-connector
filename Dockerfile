@@ -9,7 +9,23 @@
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
+# Dependency-only layer: build the full dep graph against a stub crate so
+# this (slow) layer is cached until Cargo.{toml,lock} change. The stub's own
+# fingerprints/artifacts are removed so the real source always recompiles —
+# COPY can carry mtimes older than the stub build, which would otherwise let
+# cargo ship the stub binary.
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && echo '' > src/lib.rs \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src \
+       target/release/hrc \
+       target/release/.fingerprint/hermes-relay-connector-* \
+       target/release/.fingerprint/hrc-* \
+       target/release/deps/hrc-* \
+       target/release/deps/hermes_relay_connector-* \
+       target/release/deps/libhermes_relay_connector-*
 COPY src ./src
 RUN cargo build --release --locked && mkdir -p /data
 
