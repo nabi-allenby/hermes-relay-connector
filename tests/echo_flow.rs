@@ -7,140 +7,12 @@
 //! upgrade); cross-language conformance against the real Python transport
 //! lives in `conformance/`.
 
-use futures_util::{SinkExt, StreamExt};
+mod common;
+
+use common::{upgrade_token, FakeGateway, TestServer, ADMIN_TOKEN, PROVISION_TOKEN};
+use futures_util::SinkExt;
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
-
-const ADMIN_TOKEN: &str = "test-admin-token";
-
-struct TestServer {
-    base: String,
-    http: reqwest::Client,
-}
-
-impl TestServer {
-    async fn start() -> Self {
-        let cfg = hermes_relay_connector::config::Config {
-            listen: "127.0.0.1:0".into(),
-            db_path: ":memory:".into(),
-            admin_token: ADMIN_TOKEN.into(),
-            provision_token: Some("test-provision-token".into()),
-            tenant: "test-tenant".into(),
-        };
-        let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.expect("serve");
-        });
-        Self {
-            base: format!("http://{addr}"),
-            http: reqwest::Client::new(),
-        }
-    }
-
-    async fn admin_post(&self, path: &str, body: Value) -> Value {
-        self.http
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(ADMIN_TOKEN)
-            .json(&body)
-            .send()
-            .await
-            .expect("request")
-            .json()
-            .await
-            .expect("json body")
-    }
-
-    async fn enroll(&self, gateway_id: &str) -> (String, String) {
-        let minted = self.admin_post("/admin/v1/enroll-tokens", json!({})).await;
-        let token = minted["token"].as_str().expect("token").to_string();
-        let resp: Value = self
-            .http
-            .post(format!("{}/relay/enroll", self.base))
-            .json(&json!({ "enrollmentToken": token, "gatewayId": gateway_id }))
-            .send()
-            .await
-            .expect("enroll request")
-            .json()
-            .await
-            .expect("enroll json");
-        (
-            resp["secret"].as_str().expect("secret").to_string(),
-            resp["tenant"].as_str().expect("tenant").to_string(),
-        )
-    }
-}
-
-struct FakeGateway {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    buf: String,
-}
-
-impl FakeGateway {
-    async fn dial(base: &str, bearer_token: Option<&str>) -> Self {
-        let ws_url = format!("{}/relay", base.replace("http://", "ws://"));
-        let mut request = ws_url.into_client_request().expect("ws request");
-        if let Some(token) = bearer_token {
-            request.headers_mut().insert(
-                "Authorization",
-                format!("Bearer {token}").parse().expect("header"),
-            );
-        }
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .expect("ws connect");
-        Self {
-            ws,
-            buf: String::new(),
-        }
-    }
-
-    async fn send_frame(&mut self, frame: Value) {
-        let line = format!("{frame}\n");
-        self.ws.send(Message::text(line)).await.expect("ws send");
-    }
-
-    /// Next parsed frame, or None if the peer closed. Returns Err(code) on a
-    /// Close frame so tests can assert 4401.
-    async fn next_frame(&mut self) -> Result<Value, Option<u16>> {
-        loop {
-            if let Some(idx) = self.buf.find('\n') {
-                let line: String = self.buf.drain(..=idx).collect();
-                let line = line.trim();
-                if !line.is_empty() {
-                    return Ok(serde_json::from_str(line).expect("frame json"));
-                }
-                continue;
-            }
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), self.ws.next())
-                .await
-                .expect("ws read timed out");
-            match msg {
-                Some(Ok(Message::Text(t))) => self.buf.push_str(&t),
-                Some(Ok(Message::Close(frame))) => {
-                    return Err(frame.map(|f| u16::from(f.code)));
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(_)) | None => return Err(None),
-            }
-        }
-    }
-}
-
-fn upgrade_token(gateway_id: &str, secret: &str) -> String {
-    hermes_relay_connector::auth::make_token(
-        gateway_id,
-        secret,
-        300,
-        hermes_relay_connector::store::now_unix(),
-    )
-}
 
 #[tokio::test]
 async fn full_echo_conversation_flow() {
@@ -373,7 +245,7 @@ async fn provision_endpoint_round_trip() {
     let resp: Value = server
         .http
         .post(format!("{}/relay/provision", server.base))
-        .bearer_auth("test-provision-token")
+        .bearer_auth(PROVISION_TOKEN)
         .json(&json!({
             "gatewayId": "gw-p", "platform": "echo", "botId": "b",
             "gatewayEndpoint": "", "routeKeys": ["k1"],

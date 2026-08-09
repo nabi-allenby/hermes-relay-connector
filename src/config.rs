@@ -19,6 +19,9 @@ pub struct Config {
     /// Tenant every enrollment/provision resolves to. Single-tenant in R1;
     /// multi-tenant identity resolution is post-gate roadmap.
     pub tenant: String,
+    /// Minimum seconds between wake pokes to one instance (contract §3.3:
+    /// one poke per cooldown window, not per event).
+    pub wake_cooldown_secs: u64,
 }
 
 impl Config {
@@ -39,6 +42,10 @@ impl Config {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             tenant: std::env::var("HRC_TENANT").unwrap_or_else(|_| "default".into()),
+            wake_cooldown_secs: std::env::var("HRC_WAKE_COOLDOWN_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(60),
         })
     }
 }
