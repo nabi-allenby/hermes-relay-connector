@@ -200,19 +200,34 @@ impl Discord {
     async fn op_send(&self, action: &Value) -> Result<Value, String> {
         let channel: Id<ChannelMarker> = parse_id(action, "chat_id")?;
         let content = action.get("content").and_then(Value::as_str).unwrap_or("");
-        let mut req = self.http.create_message(channel).content(content);
-        if let Some(reply_to) = action.get("reply_to").and_then(Value::as_str) {
-            if let Ok(mid) = reply_to.parse::<u64>() {
-                req = req.reply(Id::<MessageMarker>::new(mid));
+        // The relay adapter does NOT chunk non-streamed sends (pinned
+        // `gateway/relay/adapter.py` delegates to the connector), so content
+        // may exceed Discord's limit — split at word boundaries and send
+        // sequentially. The LAST message id is returned: follow-up edits and
+        // replies target the tail of the run.
+        let chunks = chunk_content(content, DISCORD_MAX_MESSAGE_CHARS);
+        let reply_to = action
+            .get("reply_to")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok());
+        let mut last_id: Option<String> = None;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut req = self.http.create_message(channel).content(chunk);
+            if i == 0 {
+                if let Some(mid) = reply_to {
+                    req = req.reply(Id::<MessageMarker>::new(mid));
+                }
             }
+            let msg = req
+                .await
+                .map_err(|e| format!("discord send failed: {e}"))?
+                .model()
+                .await
+                .map_err(|e| format!("discord send parse failed: {e}"))?;
+            last_id = Some(msg.id.to_string());
         }
-        let msg = req
-            .await
-            .map_err(|e| format!("discord send failed: {e}"))?
-            .model()
-            .await
-            .map_err(|e| format!("discord send parse failed: {e}"))?;
-        Ok(json!({ "success": true, "message_id": msg.id.to_string() }))
+        let message_id = last_id.ok_or("empty content")?;
+        Ok(json!({ "success": true, "message_id": message_id }))
     }
 
     async fn op_edit(&self, action: &Value) -> Result<Value, String> {
@@ -283,6 +298,42 @@ fn strip_bot_mention(content: &str, bot_id: Id<UserMarker>) -> String {
         .replace(&nick, "")
         .trim()
         .to_string()
+}
+
+/// Discord's message length limit in characters (our descriptor's
+/// `max_message_length`/`len_unit: chars`).
+const DISCORD_MAX_MESSAGE_CHARS: usize = 2000;
+
+/// Split `content` into ≤`limit`-char pieces, preferring newline boundaries,
+/// then spaces, hard-splitting (at char boundaries) only when a single word
+/// exceeds the limit. Never returns an empty vec for non-empty input.
+fn chunk_content(content: &str, limit: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = content;
+    while rest.chars().count() > limit {
+        // Byte index of the char boundary at `limit` chars.
+        let hard_end = rest
+            .char_indices()
+            .nth(limit)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let window = &rest[..hard_end];
+        let split_at = window
+            .rfind('\n')
+            .or_else(|| window.rfind(' '))
+            .filter(|&i| i > 0)
+            .unwrap_or(hard_end);
+        chunks.push(rest[..split_at].trim_end().to_string());
+        rest = rest[split_at..].trim_start();
+    }
+    if !rest.is_empty() || chunks.is_empty() {
+        chunks.push(rest.to_string());
+    }
+    chunks.retain(|c| !c.is_empty());
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
 }
 
 fn media_kind(content_type: Option<&str>) -> &'static str {
@@ -453,5 +504,44 @@ mod tests {
     fn slash_text_maps_to_command_type() {
         let event = adapter().normalize(&message_json(json!({ "content": "/help" })));
         assert_eq!(event["message_type"], "command");
+    }
+
+    #[test]
+    fn chunker_respects_limit_and_boundaries() {
+        // Short content: single chunk, untouched.
+        assert_eq!(chunk_content("hello", 2000), vec!["hello"]);
+        assert_eq!(chunk_content("", 2000), vec![""]);
+
+        // Prefers newline over space over hard split.
+        let text = format!("{}\n{}", "a".repeat(1500), "b".repeat(1000));
+        let chunks = chunk_content(&text, 2000);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], "a".repeat(1500));
+        assert_eq!(chunks[1], "b".repeat(1000));
+
+        // Space boundary when no newline in the window.
+        let text = format!("{} {}", "a".repeat(1990), "b".repeat(500));
+        let chunks = chunk_content(&text, 2000);
+        assert_eq!(chunks, vec!["a".repeat(1990), "b".repeat(500)]);
+
+        // One giant unbroken word: hard split at the limit, nothing lost.
+        let chunks = chunk_content(&"x".repeat(4100), 2000);
+        assert_eq!(
+            chunks.iter().map(|c| c.chars().count()).collect::<Vec<_>>(),
+            vec![2000, 2000, 100]
+        );
+        assert_eq!(chunks.concat(), "x".repeat(4100));
+
+        // Multi-byte chars: splits at char boundaries, every chunk within limit.
+        let emoji_text = "🦀".repeat(2500);
+        let chunks = chunk_content(&emoji_text, 2000);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 2000));
+        assert_eq!(chunks.concat(), emoji_text);
+
+        // The real-world failure: 5450 chars of prose all fits under the limit.
+        let prose = "How relays work. ".repeat(320); // ~5440 chars
+        let chunks = chunk_content(&prose, 2000);
+        assert!(chunks.len() >= 3);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 2000));
     }
 }

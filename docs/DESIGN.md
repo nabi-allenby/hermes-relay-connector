@@ -1,6 +1,6 @@
 # hermes-relay-connector — an open-source connector for Hermes Relay
 
-**Status:** Design approved · pre-implementation
+**Status:** v0.1.0 — G-AC passed live (all five criteria; see conformance/matrix.md)
 **Date:** 2026-08-09
 **Scope:** this document covers ONLY the relay connector. It has no Kubernetes, AKS, or platform-orchestration content by design — the connector is a standalone product. (A separate `hermes-cluster` project consumes it later as a pinned dependency; nothing here depends on that.)
 

@@ -9,43 +9,115 @@
 > [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
 > repository. "Hermes" is used only to describe interoperability.
 
-> Status: R1 complete. See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design, the verified client baseline, and the milestone plan. The final gate: **Discord fully working through the connector into unmodified Hermes agents — on any plain Linux host, no Kubernetes required.**
-
-## Why
-
-- Agents hold **no Discord token** — the connector is the sole credential and identity boundary.
-- Agents dial **out** — they run behind NAT, in containers, anywhere, with zero inbound ports.
-- **Suspend without losing messages** — the connector buffers durably while an agent is down, pokes a wake URL, and replays in order, exactly once, when it reconnects.
-- One shared Discord bot fronts many agents.
-
 Rust · single static binary (`hrc`) · SQLite state · MIT (matching upstream Hermes)
 
-## Status: R1 (echo connector)
-
-The relay protocol core is implemented and conformance-tested against the
-pinned Hermes gateway: HMAC bearer auth with secret rotation, the
-hello→descriptor handshake, live inbound delivery, the legacy outbound op set,
-`going_idle` ack, enrollment/provision, and 4401 revocation semantics.
-Durable buffering + wake (R2) and the Discord adapter (R3) are next — see the
-[milestones](docs/DESIGN.md#5-milestones-each-ends-with-a-running-artifact-and-a-tagged-pre-release).
-
-```bash
-export HRC_ADMIN_TOKEN=$(openssl rand -hex 32)
-cargo run
+```
+                Discord (bot token lives HERE and only here)
+                          │
+                          ▼
+              ┌───────────────────────────┐
+              │   hermes-relay-connector  │   durable buffer · wake poke
+              │   /relay WS · HMAC auth   │   per-chat routing · 4401 revoke
+              └───────────────────────────┘
+                          ▲  outbound-only dials (no inbound ports on agents)
+              hermes gateway processes (N agents, zero platform creds)
 ```
 
-Then mint a single-use enrollment token and enroll a gateway:
+## Status: v0.1.0 — the acceptance gate passed live
+
+Every criterion of the design's final gate ([G-AC](docs/DESIGN.md#2-final-gate--the-one-acceptance-criterion-that-defines-done)) has been verified against **real, unmodified Hermes gateways and a real Discord bot** (see [`conformance/matrix.md`](conformance/matrix.md) for the run log):
+
+1. Enrollment → authenticated WebSocket → connected-idle. ✅
+2. Real multi-turn Discord conversations: DMs + @mention channels, **streamed replies via message edits**, typing indicators, inbound image attachments. ✅
+3. **Offline buffering**: agent down → messages buffer durably (surviving a connector restart) → wake URL poked → agent revived → in-order, exactly-once replay. ✅
+4. **Two agents behind one bot** with per-chat routing and zero cross-talk. ✅
+5. **Revocation**: instance deprovisioned → socket closed `4401` → the gateway latches terminal revocation, no reconnect storm. ✅
+
+## Why use this instead of the native Discord adapter?
+
+- **Credential isolation** — the agent box never holds the Discord token; a compromised gateway can impersonate only itself.
+- **Suspend without losing messages** — the native adapter drops messages while the agent is down; the connector buffers them durably, pokes a wake URL, and replays exactly once.
+- **One bot, many agents** — several gateways front one Discord bot with per-chat routing.
+- **Outbound-only agents** — run behind NAT, in containers, anywhere; zero inbound ports.
+
+## Quickstart (Docker)
 
 ```bash
-curl -s -X POST localhost:8420/admin/v1/enroll-tokens -H "Authorization: Bearer $HRC_ADMIN_TOKEN"
+docker run -d --name hrc \
+  -v hrc-data:/data \
+  -e HRC_ADMIN_TOKEN=$(openssl rand -hex 32) \
+  -e HRC_DISCORD_TOKEN=your-bot-token \
+  -p 8420:8420 \
+  ghcr.io/nabi-allenby/hermes-relay-connector
 ```
+
+Or from source: `cargo build --release` → `target/release/hrc` (set the env below).
+
+### Enroll a gateway
 
 ```bash
-hermes gateway enroll --connector-url http://localhost:8420 --token <token>
+# 1. Mint a single-use enrollment token (connector admin):
+curl -s -X POST localhost:8420/admin/v1/enroll-tokens \
+  -H "Authorization: Bearer $HRC_ADMIN_TOKEN"
+
+# 2. Enroll the Hermes gateway with it:
+hermes gateway enroll --connector-url http://your-connector:8420 --token <token>
+
+# 3. Tell the gateway it fronts Discord, then restart it:
+#    ~/.hermes/.env → GATEWAY_RELAY_PLATFORMS=discord
 ```
 
-Conformance against the pinned counterparty (`conformance/HERMES_PIN`):
+The gateway now dials out to the connector, handshakes, and your Discord bot talks to your agent. To register a wake URL for scale-to-zero, set it on the instance record (or pass `wakeUrl` at `/relay/provision`).
+
+## Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `HRC_ADMIN_TOKEN` | *(required)* | Bearer guarding `/admin/v1/*` and the echo test API. |
+| `HRC_LISTEN` | `127.0.0.1:8420` | Listen address (the Docker image defaults to `0.0.0.0:8420`). |
+| `HRC_DB` | `hrc.db` | SQLite path (Docker: `/data/hrc.db`; keep it on a volume). |
+| `HRC_DISCORD_TOKEN` / `HRC_DISCORD_TOKEN_FILE` | *(unset)* | Discord bot token (file form preferred). Unset ⇒ Discord adapter disabled; the echo test platform still runs. |
+| `HRC_DEFAULT_GATEWAY` | *(unset)* | Gateway receiving chats with no explicit route. Unset ⇒ single registered gateway, else fail-closed drop. |
+| `HRC_PROVISION_TOKEN` | *(unset)* | Pre-shared bearer enabling `/relay/provision`. Unset ⇒ endpoint disabled (use enrollment). |
+| `HRC_TENANT` | `default` | Tenant label for enrollments (single-tenant mode). |
+| `HRC_WAKE_COOLDOWN_SECS` | `60` | Min seconds between wake pokes per instance. |
+
+Discord bot setup (Developer Portal): enable **Server Members** + **Message Content** intents; invite with the `bot` + `applications.commands` scopes and View Channels / Send Messages (+Threads) / Read History / Embed Links / Attach Files / Add Reactions permissions.
+
+## HTTP / WS surface
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /relay` | per-gateway HMAC bearer | The relay WebSocket (contract v1 frames). Bad/revoked auth ⇒ close `4401`. |
+| `POST /relay/enroll` | single-use enrollment token | Redeem for per-gateway credentials. |
+| `POST /relay/provision` | `HRC_PROVISION_TOKEN` | Runtime self-provision (rotates the secret within a 2-deep verify window). |
+| `POST /relay/policy` | per-gateway bearer | The gateway's relevance-policy declaration (§7.3). |
+| `POST /admin/v1/enroll-tokens` | admin | Mint enrollment tokens. |
+| `GET /admin/v1/instances` | admin | List instances + connection state. |
+| `POST /admin/v1/instances/{id}/revoke` | admin | Revoke: secrets stop verifying, live sockets closed `4401`. |
+| `POST /admin/v1/routes` | admin | Bind a platform chat to a gateway instance. |
+| `POST /echo/inbound`, `GET/DELETE /echo/outbox` | admin | Echo test platform (protocol testing without Discord). |
+
+## Semantics worth knowing
+
+- **Buffering** (contract §3.2): while a gateway is disconnected or has flipped `going_idle`, inbound buffers durably in SQLite with a never-reused per-instance sequence. On reconnect the backlog replays **in order, ack-gated, exactly-once-observable** — surviving both gateway and connector restarts (property-tested over randomized crash sequences).
+- **Wake** (§3.3): the first buffered event for a disconnected instance triggers one payload-free GET to its registered wake URL (cooldown-limited, best-effort). Measured pipeline overhead ≈ 2s + your wake mechanism's latency.
+- **Relevance** (§7.3): DMs always deliver; multi-party channels require @mention or reply-to-bot unless the gateway's declared policy waives it. Bot authors are dropped by default.
+- **Chunking**: the relay lane's long non-streamed replies are split into ≤2000-char Discord messages at word boundaries by the connector (the gateway-side adapter deliberately doesn't chunk).
+
+## Deviations from the upstream deployment model (v0.1.0)
+
+Tracked in [`conformance/matrix.md`](conformance/matrix.md); both are self-host simplifications to be revisited with real OIDC:
+
+1. `/relay/enroll` does **not** introspect the caller-identity bearer (Nous Portal/OIDC) — the single-use enrollment token is the proof, single-tenant.
+2. `/relay/provision` is gated by a pre-shared token instead of NAS/OIDC, and disabled when unset.
+
+## Development
 
 ```bash
-HERMES_CHECKOUT=/path/to/hermes-agent ./conformance/run.sh
+cargo test                                     # 40 tests incl. proptests + socket integration
+cargo clippy --all-targets -- -D warnings
+HERMES_CHECKOUT=/path/to/hermes-agent ./conformance/run.sh   # 25 checks vs the pinned real client
 ```
+
+The conformance suite drives the **actual pinned hermes-agent transport** (see `conformance/HERMES_PIN`) against a live connector; CI runs it on every PR, and the pin is bumped only via a PR whose CI proves the suite green against the new commit.

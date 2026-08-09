@@ -1,0 +1,10 @@
+target/
+.git/
+*.db
+*.db-wal
+*.db-shm
+.env
+conformance/
+docs/
+.github/
+tests/
