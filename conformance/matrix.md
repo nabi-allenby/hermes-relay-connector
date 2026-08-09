@@ -75,3 +75,11 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 - `cargo test`: 23/23 (unit + socket integration).
 - `conformance/run.sh` vs pinned NousResearch/hermes-agent@c9411b7: **22/22**,
   including the pinned transport's own terminal-revocation log line.
+- Forward-compat spot check vs hermes-agent@244d296 (pin+1, no relay-path
+  changes): **22/22**.
+- **Probe B1 (live, full gateway):** a real, unmodified `hermes gateway`
+  process (desktop-managed install @244d296) enrolled via `/relay/enroll`
+  (self-host mode), authenticated the WS upgrade, handshook, and held a
+  conversation turn end to end — injected inbound → typing indicator +
+  onboarding send + LLM-generated reply (OpenRouter) back through the relay,
+  with the session visible in the Hermes desktop app. R1 exit criterion met.
