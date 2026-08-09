@@ -336,9 +336,13 @@ struct EchoInboundBody {
     user_name: Option<String>,
 }
 
-/// Inject an inbound message to a connected gateway, as if a platform user had
-/// sent it. The event is a contract-§3 `MessageEvent` wire form with every
+/// Inject an inbound message for a gateway, as if a platform user had sent it.
+/// The event is a contract-§3 `MessageEvent` wire form with every
 /// always-present `SessionSource` key populated (null where unknown).
+///
+/// Delivery follows §3.2: a connected gateway's session actor decides
+/// live-vs-buffered; a disconnected (or just-closed) gateway gets a durable
+/// buffer append — and, on the FIRST buffered event, a wake poke (§3.3).
 async fn echo_inbound(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -347,9 +351,6 @@ async fn echo_inbound(
     if let Some(resp) = admin_denied(&state, &headers) {
         return resp;
     }
-    let Some(session) = state.session_for(&body.gateway_id) else {
-        return error_response(StatusCode::NOT_FOUND, "no live session for that gateway");
-    };
     let event = json!({
         "text": body.text,
         "message_type": "text",
@@ -366,14 +367,63 @@ async fn echo_inbound(
         },
         "media_urls": [],
     });
-    let frame = crate::protocol::ConnectorFrame::Inbound {
-        event,
-        buffer_id: None,
-    };
-    match session.tx.send(SessionCommand::Frame(frame)).await {
-        Ok(()) => Json(json!({ "delivered": true })).into_response(),
-        Err(_) => error_response(StatusCode::CONFLICT, "session closed while delivering"),
+
+    // Connected: route through the session actor (it decides live/buffered).
+    // A send failure means the session closed under us — fall through to the
+    // durable buffer path rather than dropping the event.
+    let mut event = event;
+    if let Some(session) = state.session_for(&body.gateway_id) {
+        match session.tx.send(SessionCommand::Inbound(event)).await {
+            Ok(()) => return Json(json!({ "delivered": true })).into_response(),
+            Err(tokio::sync::mpsc::error::SendError(SessionCommand::Inbound(ev))) => event = ev,
+            Err(_) => unreachable!("we sent Inbound"),
+        }
     }
+
+    // Disconnected: buffer durably; wake on the first buffered event.
+    match state.store.get_gateway(&body.gateway_id).await {
+        Ok(Some(record)) => match state.store.append_buffer(&body.gateway_id, &event).await {
+            Ok((seq, was_empty)) => {
+                if was_empty {
+                    maybe_wake(&state, &record);
+                }
+                Json(json!({ "buffered": true, "bufferId": seq.to_string() })).into_response()
+            }
+            Err(err) => {
+                warn!(%err, gateway_id = body.gateway_id, "buffer append failed");
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+            }
+        },
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "unknown gateway"),
+        Err(err) => {
+            warn!(%err, "store error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
+}
+
+/// Contract §3.3: payload-free, unsigned GET to the instance's registered
+/// wakeUrl — it carries no tenant data and only means "you have buffered work,
+/// reconnect." Best-effort (failures swallowed), rate-limited per instance.
+fn maybe_wake(state: &AppState, record: &crate::store::GatewayRecord) {
+    let Some(wake_url) = record.wake_url.clone().filter(|u| !u.is_empty()) else {
+        return;
+    };
+    let cooldown = std::time::Duration::from_secs(state.cfg.wake_cooldown_secs);
+    if !state.wake_poke_allowed(&record.gateway_id, cooldown) {
+        return;
+    }
+    let gateway_id = record.gateway_id.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
+        match client.get(&wake_url).send().await {
+            Ok(resp) => info!(gateway_id, status = %resp.status(), "wake poke sent"),
+            Err(err) => info!(gateway_id, %err, "wake poke failed (best-effort, swallowed)"),
+        }
+    });
 }
 
 async fn echo_outbox(State(state): State<AppState>, headers: HeaderMap) -> Response {
