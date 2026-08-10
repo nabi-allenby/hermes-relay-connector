@@ -10,6 +10,7 @@ pub mod config;
 pub mod deliver;
 pub mod discord;
 pub mod http_api;
+pub mod metrics;
 pub mod protocol;
 pub mod relay_ws;
 pub mod state;

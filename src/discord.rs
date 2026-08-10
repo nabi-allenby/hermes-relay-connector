@@ -55,9 +55,21 @@ impl Discord {
                 Ok(Event::MessageCreate(msg)) => {
                     self.handle_message(&state, &msg.0).await;
                 }
-                Ok(Event::Ready(_)) => info!("discord: gateway READY"),
+                Ok(Event::Ready(_)) => {
+                    state
+                        .metrics
+                        .discord_up
+                        .store(1, std::sync::atomic::Ordering::Relaxed);
+                    info!("discord: gateway READY")
+                }
                 Ok(_) => {}
-                Err(err) => warn!(%err, "discord: gateway event error"),
+                Err(err) => {
+                    state
+                        .metrics
+                        .discord_up
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    warn!(%err, "discord: gateway event error")
+                }
             }
         }
         warn!("discord: gateway shard loop ended");

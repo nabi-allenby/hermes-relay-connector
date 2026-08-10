@@ -36,6 +36,7 @@ pub fn gateway_router(state: AppState) -> Router {
 /// listener (single-listener compatibility).
 pub fn admin_router(state: AppState) -> Router {
     Router::new()
+        .route("/metrics", get(metrics_endpoint))
         .route("/relay/provision", post(relay_provision))
         .route(
             "/admin/v1/routes",
@@ -122,6 +123,37 @@ async fn audit_and_throttle(
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// `GET /metrics` (#14) — Prometheus text exposition. Unauthenticated like
+/// `/healthz` (standard scraper posture); it lives on the operator plane, so
+/// `HRC_ADMIN_LISTEN` network-isolates it. Counters/histograms come from the
+/// metrics registry; gauges are computed here at scrape time.
+async fn metrics_endpoint(State(state): State<AppState>) -> Response {
+    let mut body = state.metrics.render_base();
+    body.push_str("# TYPE hrc_connected_gateways gauge\n");
+    body.push_str(&format!(
+        "hrc_connected_gateways {}\n",
+        state.connected_gateway_ids().len()
+    ));
+    body.push_str("# TYPE hrc_buffered_events gauge\n");
+    if let Ok(gateways) = state.store.list_gateways().await {
+        for g in gateways {
+            let depth = state.store.buffer_len(&g.gateway_id).await.unwrap_or(0);
+            body.push_str(&format!(
+                "hrc_buffered_events{{gateway_id=\"{}\"}} {depth}\n",
+                g.gateway_id
+            ));
+        }
+    }
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
