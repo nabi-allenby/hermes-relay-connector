@@ -47,6 +47,17 @@ pub fn spawn_discord_ingress(state: &state::AppState) {
     }
 }
 
+/// Graceful-shutdown helper (#11): ask every live relay session to close
+/// with `code` (1001 Going Away on SIGTERM — never 4401, which latches
+/// terminal revocation client-side).
+pub async fn close_all_sessions(state: &state::AppState, code: u16) {
+    for gateway_id in state.connected_gateway_ids() {
+        for session in state.sessions_for(&gateway_id) {
+            let _ = session.tx.send(state::SessionCommand::Close(code)).await;
+        }
+    }
+}
+
 /// Start the buffer retention sweeper (HRC_BUFFER_MAX_AGE_SECS): purge
 /// undelivered buffered events older than the cap, at startup and hourly.
 /// No-op when the cap is 0.

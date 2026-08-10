@@ -17,6 +17,7 @@ pub const PROVISION_TOKEN: &str = "test-provision-token";
 pub struct TestServer {
     pub base: String,
     pub http: reqwest::Client,
+    pub state: hermes_relay_connector::state::AppState,
     serve_task: tokio::task::JoinHandle<()>,
 }
 
@@ -51,7 +52,7 @@ impl TestServer {
             buffer_max_age_secs: 0,
         };
         tweak(&mut cfg);
-        let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
+        let (state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -67,6 +68,7 @@ impl TestServer {
         Self {
             base: format!("http://{addr}"),
             http: reqwest::Client::new(),
+            state,
             serve_task,
         }
     }

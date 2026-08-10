@@ -27,13 +27,15 @@ RUN mkdir src \
        target/release/deps/hermes_relay_connector-* \
        target/release/deps/libhermes_relay_connector-*
 COPY src ./src
-RUN cargo build --release --locked && mkdir -p /data
+# /data is created (and owned) here because scratch has no shell to chown in;
+# 65532 is the distroless "nonroot" convention.
+RUN cargo build --release --locked && mkdir -p /data && chown 65532:65532 /data
 
 FROM scratch
 COPY --from=build /src/target/release/hrc /hrc
 # Scratch has no filesystem — bring the state directory with us so the
 # default HRC_DB=/data/hrc.db works even without a mounted volume.
-COPY --from=build /data /data
+COPY --from=build --chown=65532:65532 /data /data
 # twilight/reqwest verify TLS via the platform trust store; scratch has none,
 # so ship the Mozilla CA bundle and point the loaders at it.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -42,4 +44,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     HRC_DB=/data/hrc.db
 VOLUME /data
 EXPOSE 8420
+# Non-root (#9): numeric so Kubernetes `runAsNonRoot: true` can verify it.
+# A mounted /data volume needs matching ownership (fsGroup: 65532).
+USER 65532:65532
 ENTRYPOINT ["/hrc"]
