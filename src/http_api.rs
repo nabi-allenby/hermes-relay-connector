@@ -21,12 +21,19 @@ pub fn router(state: AppState) -> Router {
         .route("/relay/enroll", post(relay_enroll))
         .route("/relay/provision", post(relay_provision))
         .route("/relay/policy", post(relay_policy))
-        .route("/admin/v1/routes", post(admin_set_route))
+        .route(
+            "/admin/v1/routes",
+            post(admin_set_route).get(admin_list_routes),
+        )
+        .route(
+            "/admin/v1/routes/{platform}/{chat_id}",
+            axum::routing::delete(admin_delete_route),
+        )
         .route("/admin/v1/enroll-tokens", post(admin_mint_enroll_token))
         .route("/admin/v1/instances", get(admin_list_instances))
         .route(
             "/admin/v1/instances/{gateway_id}",
-            axum::routing::delete(admin_delete_instance),
+            axum::routing::delete(admin_delete_instance).patch(admin_patch_instance),
         )
         .route(
             "/admin/v1/instances/{gateway_id}/revoke",
@@ -282,20 +289,38 @@ async fn admin_list_instances(State(state): State<AppState>, headers: HeaderMap)
     match state.store.list_gateways().await {
         Ok(gateways) => {
             let connected = state.connected_gateway_ids();
-            let list: Vec<Value> = gateways
-                .into_iter()
-                .map(|g| {
-                    json!({
-                        "gatewayId": g.gateway_id,
-                        "tenant": g.tenant,
-                        "instanceId": g.instance_id,
-                        "wakeUrl": g.wake_url,
-                        "displayName": g.display_name,
-                        "revoked": g.revoked,
-                        "connected": connected.contains(&g.gateway_id),
-                    })
-                })
-                .collect();
+            let mut list: Vec<Value> = Vec::with_capacity(gateways.len());
+            for g in gateways {
+                let buffered = state
+                    .store
+                    .buffer_len(&g.gateway_id)
+                    .await
+                    .unwrap_or_default();
+                // Activity fields (#7) power external idle sweepers. They are
+                // in-memory: absent after a connector restart, which a sweeper
+                // must read as "unknown — don't suspend yet". turnInFlight is
+                // the conservative v1 heuristic (an inbound delivered with no
+                // later outbound action), at unix-second granularity.
+                let activity = state.activity_for(&g.gateway_id);
+                let turn_in_flight = match (activity.last_inbound_at, activity.last_outbound_at) {
+                    (Some(inbound), Some(outbound)) => inbound > outbound,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                list.push(json!({
+                    "gatewayId": g.gateway_id,
+                    "tenant": g.tenant,
+                    "instanceId": g.instance_id,
+                    "wakeUrl": g.wake_url,
+                    "displayName": g.display_name,
+                    "revoked": g.revoked,
+                    "connected": connected.contains(&g.gateway_id),
+                    "bufferedCount": buffered,
+                    "lastInboundAt": activity.last_inbound_at,
+                    "lastOutboundAt": activity.last_outbound_at,
+                    "turnInFlight": turn_in_flight,
+                }));
+            }
             Json(json!({ "instances": list })).into_response()
         }
         Err(err) => {
@@ -334,6 +359,66 @@ async fn admin_revoke(
             warn!(%err, gateway_id, "revoke failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchInstanceBody {
+    #[serde(default, rename = "wakeUrl")]
+    wake_url: Option<String>,
+    #[serde(default, rename = "displayName")]
+    display_name: Option<String>,
+}
+
+/// `PATCH /admin/v1/instances/{id}` — partial update of mutable instance
+/// fields (#10): `wakeUrl` (a warm-pool spare learns its session-specific wake
+/// target at adoption time) and `displayName`. Omitted fields are untouched;
+/// the next §3.3 poke reads the stored record, so an update takes effect
+/// immediately. 404 unknown, 409 revoked.
+async fn admin_patch_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gateway_id): Path<String>,
+    Json(body): Json<PatchInstanceBody>,
+) -> Response {
+    if let Some(resp) = admin_denied(&state, &headers) {
+        return resp;
+    }
+    let record = match state.store.get_gateway(&gateway_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "unknown gateway"),
+        Err(err) => {
+            warn!(%err, gateway_id, "patch: get failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error");
+        }
+    };
+    if record.revoked {
+        return error_response(StatusCode::CONFLICT, "gateway is revoked");
+    }
+    if let Err(err) = state
+        .store
+        .set_instance_meta(
+            &gateway_id,
+            None,
+            body.wake_url.as_deref(),
+            body.display_name.as_deref(),
+        )
+        .await
+    {
+        warn!(%err, gateway_id, "patch: update failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error");
+    }
+    info!(gateway_id, "instance patched");
+    match state.store.get_gateway(&gateway_id).await {
+        Ok(Some(g)) => Json(json!({
+            "gatewayId": g.gateway_id,
+            "instanceId": g.instance_id,
+            "wakeUrl": g.wake_url,
+            "displayName": g.display_name,
+            "revoked": g.revoked,
+        }))
+        .into_response(),
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
     }
 }
 
@@ -519,6 +604,58 @@ struct RouteBody {
 
 fn default_platform() -> String {
     "discord".to_string()
+}
+
+/// `GET /admin/v1/routes[?gatewayId=…]` — list chat bindings (#12): a
+/// stateless external controller audits and reconciles routing state from
+/// this instead of mirroring its writes.
+async fn admin_list_routes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(resp) = admin_denied(&state, &headers) {
+        return resp;
+    }
+    let filter = query.get("gatewayId").map(String::as_str);
+    match state.store.list_chat_routes(filter).await {
+        Ok(routes) => {
+            let list: Vec<Value> = routes
+                .into_iter()
+                .map(|(platform, chat_id, gateway_id)| {
+                    json!({ "platform": platform, "chatId": chat_id, "gatewayId": gateway_id })
+                })
+                .collect();
+            Json(json!({ "routes": list })).into_response()
+        }
+        Err(err) => {
+            warn!(%err, "list routes failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
+}
+
+/// `DELETE /admin/v1/routes/{platform}/{chat_id}` — unbind a chat (#12); it
+/// falls back to default-gateway / fail-closed resolution.
+async fn admin_delete_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((platform, chat_id)): Path<(String, String)>,
+) -> Response {
+    if let Some(resp) = admin_denied(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_chat_route(&platform, &chat_id).await {
+        Ok(true) => {
+            info!(platform, chat_id, "chat route deleted");
+            Json(json!({ "deleted": true })).into_response()
+        }
+        Ok(false) => error_response(StatusCode::NOT_FOUND, "no such binding"),
+        Err(err) => {
+            warn!(%err, "route delete failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
 }
 
 /// `POST /admin/v1/routes` — bind a platform chat to a gateway instance

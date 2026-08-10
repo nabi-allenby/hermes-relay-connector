@@ -94,10 +94,13 @@ Discord bot setup (Developer Portal): enable **Server Members** + **Message Cont
 | `POST /relay/provision` | `HRC_PROVISION_TOKEN` | Runtime self-provision (rotates the secret within a 2-deep verify window). |
 | `POST /relay/policy` | per-gateway bearer | The gateway's relevance-policy declaration (§7.3). |
 | `POST /admin/v1/enroll-tokens` | admin | Mint enrollment tokens. |
-| `GET /admin/v1/instances` | admin | List instances + connection state. |
+| `GET /admin/v1/instances` | admin | List instances: connection state plus sweeper telemetry — `bufferedCount`, `lastInboundAt`/`lastOutboundAt` (unix secs, in-memory: absent after a restart ⇒ treat as "don't suspend yet"), and the conservative `turnInFlight` heuristic (inbound delivered, no later outbound action). |
+| `PATCH /admin/v1/instances/{id}` | admin | Partial update of `wakeUrl` / `displayName` (warm-pool spares learn their wake target at adoption). Omitted fields untouched; next poke uses the new URL. `404` unknown, `409` revoked. |
 | `POST /admin/v1/instances/{id}/revoke` | admin | Revoke: secrets stop verifying, live sockets closed `4401`. **Terminal** — a revoked id refuses re-enroll/re-provision (`409`) until deleted. |
 | `DELETE /admin/v1/instances/{id}` | admin | Deprovision: closes sockets `4401`, then cascade-purges the instance (buffered events, chat bindings, routes, policy, secrets, row) in one transaction. The only path that reclaims a revoked id. |
 | `POST /admin/v1/routes` | admin | Bind a platform chat to a gateway instance. |
+| `GET /admin/v1/routes[?gatewayId=…]` | admin | List chat bindings (stateless controllers reconcile from this). |
+| `DELETE /admin/v1/routes/{platform}/{chatId}` | admin | Unbind a chat — it falls back to default-gateway / fail-closed resolution. `404` when unbound. |
 | `POST /echo/inbound`, `GET/DELETE /echo/outbox` | admin | Echo test platform (protocol testing without Discord). |
 
 ## Semantics worth knowing

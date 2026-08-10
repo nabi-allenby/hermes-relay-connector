@@ -50,6 +50,20 @@ struct Inner {
     /// Wake-poke cooldown stamps (contract §3.3: one poke per cooldown window
     /// per instance, in-memory — a restart re-poking once is harmless).
     wake_stamps: Mutex<HashMap<String, std::time::Instant>>,
+    /// Per-gateway activity timestamps for external idle sweepers (#7).
+    /// In-memory by design: a connector restart clears them, and a sweeper
+    /// must treat absent fields as "unknown — don't suspend yet", which is
+    /// the conservative direction.
+    activity: Mutex<HashMap<String, Activity>>,
+}
+
+/// Activity exposure for `GET /admin/v1/instances` (unix seconds).
+#[derive(Clone, Copy, Default)]
+pub struct Activity {
+    /// Last event delivered TO the gateway (live or buffered replay).
+    pub last_inbound_at: Option<u64>,
+    /// Last outbound action the gateway asked the connector to execute.
+    pub last_outbound_at: Option<u64>,
 }
 
 impl AppState {
@@ -64,6 +78,7 @@ impl AppState {
                 echo_outbox: Mutex::new(Vec::new()),
                 echo_msg_counter: AtomicU64::new(1),
                 wake_stamps: Mutex::new(HashMap::new()),
+                activity: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -168,5 +183,37 @@ impl AppState {
                 true
             }
         }
+    }
+
+    // ── activity exposure (#7) ───────────────────────────────────────────
+
+    pub fn touch_inbound(&self, gateway_id: &str) {
+        self.inner
+            .activity
+            .lock()
+            .expect("activity lock")
+            .entry(gateway_id.to_string())
+            .or_default()
+            .last_inbound_at = Some(crate::store::now_unix());
+    }
+
+    pub fn touch_outbound(&self, gateway_id: &str) {
+        self.inner
+            .activity
+            .lock()
+            .expect("activity lock")
+            .entry(gateway_id.to_string())
+            .or_default()
+            .last_outbound_at = Some(crate::store::now_unix());
+    }
+
+    pub fn activity_for(&self, gateway_id: &str) -> Activity {
+        self.inner
+            .activity
+            .lock()
+            .expect("activity lock")
+            .get(gateway_id)
+            .copied()
+            .unwrap_or_default()
     }
 }
