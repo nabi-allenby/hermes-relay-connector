@@ -113,6 +113,30 @@ Discord bot setup (Developer Portal): enable **Server Members** + **Message Cont
 - **Revocation is terminal**: matching the client's 4401 latch, no provisioning path can silently resurrect a revoked id (that would hand its chat bindings and undelivered backlog to the new holder). Reclaiming an id requires the explicit admin `DELETE`, which destroys that state first.
 - **Chunking**: the relay lane's long non-streamed replies are split into ≤2000-char Discord messages at word boundaries by the connector (the gateway-side adapter deliberately doesn't chunk).
 
+## Observability
+
+`GET /metrics` serves Prometheus text exposition (unauthenticated, like `/healthz`; it lives on the operator plane, so `HRC_ADMIN_LISTEN` network-isolates it). Import [`docs/observability/grafana-dashboard.json`](docs/observability/grafana-dashboard.json) for a ready-made overview (sessions, buffer depth, wake p95, error rates).
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `hrc_connected_gateways` | gauge | Live relay WS sessions. |
+| `hrc_buffered_events{gateway_id}` | gauge | Undelivered backlog per instance — alert on sustained growth (wedged instance). |
+| `hrc_discord_gateway_up` | gauge | 1 after the Discord shard's READY, 0 on shard errors / not configured. |
+| `hrc_inbound_events_total` | counter | Platform events accepted (live or buffered). |
+| `hrc_outbound_actions_total{action}` | counter | Gateway actions executed (`send`, `edit`, …). |
+| `hrc_wake_pokes_total{outcome}` | counter | Pokes `sent` / `failed` / `cooldown_suppressed`. |
+| `hrc_auth_failures_total`, `hrc_closes_4401_total` | counter | Denials on the credentialed planes; 4401 closes (bad upgrades + revocations). |
+| `hrc_outbound_latency_seconds`, `hrc_drain_duration_seconds`, `hrc_wake_to_reconnect_seconds` | histogram | Op latency; reconnect-drain time; full poke→redial cycle (≈3.6s measured with Docker `docker start` wake). |
+
+Scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: hrc
+    static_configs:
+      - targets: ["your-connector:8420"]   # or the HRC_ADMIN_LISTEN address
+```
+
 ## Security notes
 
 - **Audit log**: every auth-gated mutation (and every denial) on the admin/enroll/provision planes emits a structured `target: "audit"` tracing line with method, path, source IP, and status. Failed auth is throttled per source IP (10 failures/60s → `429`).

@@ -35,6 +35,8 @@ pub struct AppState {
     pub store: Store,
     /// The Discord platform adapter, when a bot token is configured.
     pub discord: Option<Arc<crate::discord::Discord>>,
+    /// Prometheus counters/histograms (#14); gauges are computed at scrape.
+    pub metrics: Arc<crate::metrics::Metrics>,
     inner: Arc<Inner>,
 }
 
@@ -82,6 +84,7 @@ impl AppState {
             cfg: Arc::new(cfg),
             store,
             discord,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashMap::new()),
                 session_counter: AtomicU64::new(1),
@@ -242,6 +245,9 @@ impl AppState {
 
     /// Record one failed auth attempt from `source` (rolls the window).
     pub fn note_auth_failure(&self, source: &str) {
+        self.metrics
+            .auth_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut map = self.inner.auth_failures.lock().expect("auth lock");
         let now = std::time::Instant::now();
         let entry = map.entry(source.to_string()).or_insert((0, now));

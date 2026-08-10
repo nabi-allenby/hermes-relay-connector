@@ -1,0 +1,130 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "title": "hermes-relay-connector",
+  "uid": "hrc-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Connected gateways",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "hrc_connected_gateways", "refId": "A" }]
+    },
+    {
+      "type": "stat",
+      "title": "Discord shard",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "hrc_discord_gateway_up", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ]
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Buffered backlog (all instances)",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "sum(hrc_buffered_events)", "refId": "A" }]
+    },
+    {
+      "type": "stat",
+      "title": "Wake p95 (poke → reconnect)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(hrc_wake_to_reconnect_seconds_bucket[1h]))",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "type": "timeseries",
+      "title": "Buffer depth per instance",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "hrc_buffered_events", "legendFormat": "{{gateway_id}}", "refId": "A" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Throughput (events/min)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "rate(hrc_inbound_events_total[5m]) * 60", "legendFormat": "inbound", "refId": "A" },
+        { "expr": "sum by (action) (rate(hrc_outbound_actions_total[5m])) * 60", "legendFormat": "outbound {{action}}", "refId": "B" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Wake pokes by outcome",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "increase(hrc_wake_pokes_total[15m])", "legendFormat": "{{outcome}}", "refId": "A" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Auth failures & 4401 closes",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "increase(hrc_auth_failures_total[15m])", "legendFormat": "auth failures", "refId": "A" },
+        { "expr": "increase(hrc_closes_4401_total[15m])", "legendFormat": "4401 closes", "refId": "B" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency p95 (outbound / drain)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(hrc_outbound_latency_seconds_bucket[15m]))",
+          "legendFormat": "outbound p95",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, rate(hrc_drain_duration_seconds_bucket[15m]))",
+          "legendFormat": "drain p95",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    }
+  ]
+}

@@ -98,6 +98,9 @@ struct SessionCtx {
     live_ok: bool,
     /// The seq of the buffered delivery currently awaiting its inbound_ack.
     pending: Option<i64>,
+    /// First buffered send of this session's drain, for the drain-duration
+    /// histogram (observed when the flip clears).
+    drain_started: Option<std::time::Instant>,
 }
 
 impl SessionCtx {
@@ -112,6 +115,8 @@ impl SessionCtx {
             Ok(Some((seq, event))) => {
                 self.pending = Some(seq);
                 self.live_ok = false;
+                self.drain_started
+                    .get_or_insert_with(std::time::Instant::now);
                 self.state.touch_inbound(&self.gateway_id);
                 out.push(ConnectorFrame::Inbound {
                     event,
@@ -120,7 +125,14 @@ impl SessionCtx {
             }
             Ok(None) => {
                 match self.state.store.clear_flip_if_empty(&self.gateway_id).await {
-                    Ok(true) => self.live_ok = true,
+                    Ok(true) => {
+                        if let Some(started) = self.drain_started.take() {
+                            self.state
+                                .metrics
+                                .observe_drain(started.elapsed().as_secs_f64());
+                        }
+                        self.live_ok = true;
+                    }
                     Ok(false) => {
                         // An append raced the clear; drain the straggler.
                         Box::pin(self.pump(out)).await;
@@ -199,6 +211,12 @@ impl SessionCtx {
                 ..
             } => {
                 self.state.touch_outbound(&self.gateway_id);
+                let op = action
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let started = std::time::Instant::now();
                 // Per-frame egress platform tag, falling back to the session's
                 // default (first hello'd) identity — Phase 1.5 semantics.
                 let target = platform
@@ -222,6 +240,9 @@ impl SessionCtx {
                         platform.as_deref(),
                     ),
                 };
+                self.state
+                    .metrics
+                    .note_outbound(&op, started.elapsed().as_secs_f64());
                 out.push(ConnectorFrame::OutboundResult { request_id, result });
             }
             GatewayFrame::InboundAck { buffer_id } => match buffer_id.parse::<i64>().ok() {
@@ -298,6 +319,10 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
         Ok(id) => id,
         Err(reason) => {
             info!(reason, "relay upgrade rejected; closing 4401");
+            state
+                .metrics
+                .closes_4401
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = socket
                 .send(Message::Close(Some(CloseFrame {
                     code: CLOSE_UNAUTHORIZED,
@@ -318,6 +343,8 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
         session_id = handle.session_id,
         "relay session connected"
     );
+    // Closes the wake→reconnect measurement when a poke preceded this dial.
+    state.metrics.session_connected(&gateway_id);
 
     let mut ctx = SessionCtx {
         state: state.clone(),
@@ -327,6 +354,7 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
         idle_flipped: false,
         live_ok: false,
         pending: None,
+        drain_started: None,
     };
     let mut assembler = LineAssembler::default();
     let mut out: Vec<ConnectorFrame> = Vec::new();
@@ -340,7 +368,12 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
                     info!(gateway_id, code, "closing relay session by command");
                     // 4401 latches terminal revocation client-side; 1001 is
                     // the graceful-shutdown goodbye (reconnect welcome).
-                    let reason = if code == CLOSE_UNAUTHORIZED { "revoked" } else { "going away" };
+                    let reason = if code == CLOSE_UNAUTHORIZED {
+                        state.metrics.closes_4401.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        "revoked"
+                    } else {
+                        "going away"
+                    };
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame { code, reason: reason.into() })))
                         .await;

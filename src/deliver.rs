@@ -20,6 +20,10 @@ pub enum Delivery {
 }
 
 pub async fn deliver_or_buffer(state: &AppState, gateway_id: &str, event: Value) -> Delivery {
+    state
+        .metrics
+        .inbound_events
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Connected: the session actor owns the live-vs-buffered decision. A send
     // failure means the session closed under us — fall through to the durable
     // path rather than dropping the event.
@@ -62,17 +66,30 @@ pub fn maybe_wake(state: &AppState, record: &GatewayRecord) {
     };
     let cooldown = std::time::Duration::from_secs(state.cfg.wake_cooldown_secs);
     if !state.wake_poke_allowed(&record.gateway_id, cooldown) {
+        state
+            .metrics
+            .note_wake(crate::metrics::WakeOutcome::CooldownSuppressed);
         return;
     }
     let gateway_id = record.gateway_id.clone();
+    // Timer armed before the GET so the histogram covers the full
+    // poke→boot→redial cycle (measured ≈3.6s in the Docker parity run).
+    state.metrics.wake_poked(&gateway_id);
+    let metrics = state.metrics.clone();
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("reqwest client");
         match client.get(&wake_url).send().await {
-            Ok(resp) => info!(gateway_id, status = %resp.status(), "wake poke sent"),
-            Err(err) => info!(gateway_id, %err, "wake poke failed (best-effort, swallowed)"),
+            Ok(resp) => {
+                metrics.note_wake(crate::metrics::WakeOutcome::Sent);
+                info!(gateway_id, status = %resp.status(), "wake poke sent")
+            }
+            Err(err) => {
+                metrics.note_wake(crate::metrics::WakeOutcome::Failed);
+                info!(gateway_id, %err, "wake poke failed (best-effort, swallowed)")
+            }
         }
     });
 }
