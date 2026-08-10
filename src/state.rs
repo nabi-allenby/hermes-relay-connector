@@ -55,7 +55,17 @@ struct Inner {
     /// must treat absent fields as "unknown — don't suspend yet", which is
     /// the conservative direction.
     activity: Mutex<HashMap<String, Activity>>,
+    /// #21: per-source-IP failed-auth counter for the static-bearer planes.
+    /// (count, window_start); in-memory — brute force across restarts is not
+    /// the threat, 256-bit tokens are; this quiets probing and makes 401
+    /// storms visible.
+    auth_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
 }
+
+/// Failed-auth throttle window (#21).
+const AUTH_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Failures per window per IP before requests are answered 429.
+const AUTH_FAIL_MAX: u32 = 10;
 
 /// Activity exposure for `GET /admin/v1/instances` (unix seconds).
 #[derive(Clone, Copy, Default)]
@@ -79,6 +89,7 @@ impl AppState {
                 echo_msg_counter: AtomicU64::new(1),
                 wake_stamps: Mutex::new(HashMap::new()),
                 activity: Mutex::new(HashMap::new()),
+                auth_failures: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -215,5 +226,28 @@ impl AppState {
             .get(gateway_id)
             .copied()
             .unwrap_or_default()
+    }
+
+    // ── failed-auth throttle (#21) ───────────────────────────────────────
+
+    /// True when this source has burned through its failed-auth budget for
+    /// the current window (callers answer 429 without running the handler).
+    pub fn auth_throttled(&self, source: &str) -> bool {
+        let map = self.inner.auth_failures.lock().expect("auth lock");
+        match map.get(source) {
+            Some((count, start)) => *count >= AUTH_FAIL_MAX && start.elapsed() < AUTH_FAIL_WINDOW,
+            None => false,
+        }
+    }
+
+    /// Record one failed auth attempt from `source` (rolls the window).
+    pub fn note_auth_failure(&self, source: &str) {
+        let mut map = self.inner.auth_failures.lock().expect("auth lock");
+        let now = std::time::Instant::now();
+        let entry = map.entry(source.to_string()).or_insert((0, now));
+        if entry.1.elapsed() >= AUTH_FAIL_WINDOW {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
     }
 }

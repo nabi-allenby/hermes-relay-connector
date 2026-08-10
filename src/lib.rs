@@ -21,6 +21,10 @@ use anyhow::{Context, Result};
 /// When a Discord token is configured the adapter authenticates here (fail
 /// fast on a bad token); the ingress shard is spawned by the caller via
 /// [`spawn_discord_ingress`].
+///
+/// The returned router is the MERGED single-listener surface. With
+/// `HRC_ADMIN_LISTEN` set, `main` instead serves `http_api::gateway_router`
+/// and `http_api::admin_router` on their own binds (#18).
 pub async fn build(cfg: config::Config) -> Result<(state::AppState, axum::Router)> {
     let store = store::Store::open(&cfg.db_path).await?;
     let discord = match cfg.discord_token.clone() {
