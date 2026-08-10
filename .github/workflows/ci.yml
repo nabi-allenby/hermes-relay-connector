@@ -31,8 +31,10 @@ jobs:
         with:
           context: .
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Scope shared with release.yml's amd64 leg so releases start from
+          # warm dependency layers built here on main.
+          cache-from: type=gha,scope=linux-amd64
+          cache-to: type=gha,mode=max,scope=linux-amd64
 
   conformance:
     runs-on: ubuntu-latest
