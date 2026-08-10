@@ -36,6 +36,11 @@ use tracing::{debug, info, warn};
 /// WS close code for unauthorized/revoked upgrades (contract §6.1).
 pub const CLOSE_UNAUTHORIZED: u16 = 4401;
 
+/// RFC 6455 "Going Away" — the graceful-shutdown close (#11). Deliberately
+/// NOT 4401: a post-handshake 4401 latches terminal revocation client-side,
+/// while 1001 leaves the gateway's reconnect supervisor free to redial.
+pub const CLOSE_GOING_AWAY: u16 = 1001;
+
 pub async fn relay_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -333,8 +338,11 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
                 Some(SessionCommand::Frame(frame)) => out.push(frame),
                 Some(SessionCommand::Close(code)) => {
                     info!(gateway_id, code, "closing relay session by command");
+                    // 4401 latches terminal revocation client-side; 1001 is
+                    // the graceful-shutdown goodbye (reconnect welcome).
+                    let reason = if code == CLOSE_UNAUTHORIZED { "revoked" } else { "going away" };
                     let _ = socket
-                        .send(Message::Close(Some(CloseFrame { code, reason: "revoked".into() })))
+                        .send(Message::Close(Some(CloseFrame { code, reason: reason.into() })))
                         .await;
                     break 'session;
                 }

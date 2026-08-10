@@ -634,6 +634,12 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Graceful shutdown (#11): close the pool so SQLite flushes/checkpoints
+    /// cleanly instead of dying mid-write on SIGTERM.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Retention cap (HRC_BUFFER_MAX_AGE_SECS): drop buffered events created
     /// before `cutoff_unix`, across all gateways. Returns the purged count.
     /// Safe against an in-flight drain: a purged pending entry's ack is a
