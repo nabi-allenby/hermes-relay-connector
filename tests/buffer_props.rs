@@ -27,6 +27,12 @@ enum Op {
     /// going_idle flip on / guarded clear.
     Flip,
     ClearFlip,
+    /// Retention purge (#17) with a future cutoff: every pending entry drops;
+    /// the seq counter must NOT reset (it lives on the gateway row).
+    PurgeAll,
+    /// Cascade delete + immediate re-register (#16): a fresh identity — empty
+    /// buffer, flip cleared, and the ONE legitimate seq restart.
+    DeleteAndReregister,
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -37,6 +43,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => Just(Op::CrashRestart),
         1 => Just(Op::Flip),
         1 => Just(Op::ClearFlip),
+        1 => Just(Op::PurgeAll),
+        1 => Just(Op::DeleteAndReregister),
     ]
 }
 
@@ -118,6 +126,30 @@ async fn run_sequence(db: &str, ops: Vec<Op>) {
                 if cleared {
                     flipped = false;
                 }
+            }
+            Op::PurgeAll => {
+                // Every entry was created in the past; a future cutoff drops
+                // them all and reports the exact count.
+                let purged = store
+                    .purge_buffer_older_than(hermes_relay_connector::store::now_unix() + 10)
+                    .await
+                    .expect("purge");
+                assert_eq!(purged, model.len() as u64, "purge count diverged");
+                model.clear();
+                // The counter never resets on purge: the next append's seq is
+                // asserted > last_seq by the Append arm.
+            }
+            Op::DeleteAndReregister => {
+                assert!(store.delete_gateway("gw").await.expect("delete"));
+                store
+                    .register_gateway("gw", "t")
+                    .await
+                    .expect("re-register");
+                model.clear();
+                flipped = false;
+                // Fresh identity: the one place a seq restart is legitimate
+                // (the old identity's sessions are gone by construction).
+                last_seq = 0;
             }
         }
         check_agreement(&store, &model, flipped).await;

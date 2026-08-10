@@ -81,6 +81,7 @@ The gateway now dials out to the connector, handshakes, and your Discord bot tal
 | `HRC_PROVISION_TOKEN` | *(unset)* | Pre-shared bearer enabling `/relay/provision`. Unset ⇒ endpoint disabled (use enrollment). |
 | `HRC_TENANT` | `default` | Tenant label for enrollments (single-tenant mode). |
 | `HRC_WAKE_COOLDOWN_SECS` | `60` | Min seconds between wake pokes per instance. |
+| `HRC_BUFFER_MAX_AGE_SECS` | `1209600` (14 days) | Retention cap for undelivered buffered events; older entries are purged hourly (bounds disk growth and at-rest message exposure for gateways that never return). `0` disables. |
 
 Discord bot setup (Developer Portal): enable **Server Members** + **Message Content** intents; invite with the `bot` + `applications.commands` scopes and View Channels / Send Messages (+Threads) / Read History / Embed Links / Attach Files / Add Reactions permissions.
 
@@ -94,7 +95,8 @@ Discord bot setup (Developer Portal): enable **Server Members** + **Message Cont
 | `POST /relay/policy` | per-gateway bearer | The gateway's relevance-policy declaration (§7.3). |
 | `POST /admin/v1/enroll-tokens` | admin | Mint enrollment tokens. |
 | `GET /admin/v1/instances` | admin | List instances + connection state. |
-| `POST /admin/v1/instances/{id}/revoke` | admin | Revoke: secrets stop verifying, live sockets closed `4401`. |
+| `POST /admin/v1/instances/{id}/revoke` | admin | Revoke: secrets stop verifying, live sockets closed `4401`. **Terminal** — a revoked id refuses re-enroll/re-provision (`409`) until deleted. |
+| `DELETE /admin/v1/instances/{id}` | admin | Deprovision: closes sockets `4401`, then cascade-purges the instance (buffered events, chat bindings, routes, policy, secrets, row) in one transaction. The only path that reclaims a revoked id. |
 | `POST /admin/v1/routes` | admin | Bind a platform chat to a gateway instance. |
 | `POST /echo/inbound`, `GET/DELETE /echo/outbox` | admin | Echo test platform (protocol testing without Discord). |
 
@@ -103,6 +105,7 @@ Discord bot setup (Developer Portal): enable **Server Members** + **Message Cont
 - **Buffering** (contract §3.2): while a gateway is disconnected or has flipped `going_idle`, inbound buffers durably in SQLite with a never-reused per-instance sequence. On reconnect the backlog replays **in order, ack-gated, exactly-once-observable** — surviving both gateway and connector restarts (property-tested over randomized crash sequences).
 - **Wake** (§3.3): the first buffered event for a disconnected instance triggers one payload-free GET to its registered wake URL (cooldown-limited, best-effort). Measured pipeline overhead ≈ 2s + your wake mechanism's latency.
 - **Relevance** (§7.3): DMs always deliver; multi-party channels require @mention or reply-to-bot unless the gateway's declared policy waives it. Bot authors are dropped by default.
+- **Revocation is terminal**: matching the client's 4401 latch, no provisioning path can silently resurrect a revoked id (that would hand its chat bindings and undelivered backlog to the new holder). Reclaiming an id requires the explicit admin `DELETE`, which destroys that state first.
 - **Chunking**: the relay lane's long non-streamed replies are split into ≤2000-char Discord messages at word boundaries by the connector (the gateway-side adapter deliberately doesn't chunk).
 
 ## Deviations from the upstream deployment model (v0.1.0)

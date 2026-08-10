@@ -36,6 +36,23 @@ pub struct GatewayRecord {
     pub buffered_only: bool,
 }
 
+/// Registration refused because the gateway id is revoked. Typed so the HTTP
+/// layer can answer 409 (reclaim requires an explicit admin delete) instead of
+/// the generic 403. Revocation is terminal: matching the client's 4401 latch,
+/// no provisioning path may silently resurrect a revoked identity — doing so
+/// would re-attach its old chat routes and undelivered buffer to the new
+/// holder of the id.
+#[derive(Debug)]
+pub struct RevokedGateway;
+
+impl std::fmt::Display for RevokedGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gateway id is revoked; delete the instance to reuse it")
+    }
+}
+
+impl std::error::Error for RevokedGateway {}
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -200,8 +217,9 @@ impl Store {
 
     /// Mint a fresh per-gateway secret for `gateway_id` under `tenant`,
     /// rotating any existing secrets down the verify list. Get-or-creates the
-    /// delivery key. Re-registering under a DIFFERENT tenant is refused.
-    /// Returns (new_secret, delivery_key).
+    /// delivery key. Re-registering under a DIFFERENT tenant is refused, and a
+    /// REVOKED id is refused with [`RevokedGateway`] — revive requires an
+    /// explicit `delete_gateway` first. Returns (new_secret, delivery_key).
     pub async fn register_gateway(
         &self,
         gateway_id: &str,
@@ -214,17 +232,25 @@ impl Store {
                 if existing.tenant != tenant {
                     bail!("gateway_id already registered to another tenant");
                 }
+                if existing.revoked {
+                    return Err(RevokedGateway.into());
+                }
                 let mut secrets = existing.secrets;
                 secrets.insert(0, new_secret.clone());
                 secrets.truncate(SECRET_ROTATION_DEPTH);
-                sqlx::query(
-                    "UPDATE gateways SET secrets = ?, revoked = 0, updated_at = ? WHERE gateway_id = ?",
+                // `AND revoked = 0` re-checks under the write: a revoke racing
+                // this rotation must win, not be silently overwritten.
+                let res = sqlx::query(
+                    "UPDATE gateways SET secrets = ?, updated_at = ? WHERE gateway_id = ? AND revoked = 0",
                 )
                 .bind(serde_json::to_string(&secrets)?)
                 .bind(now)
                 .bind(gateway_id)
                 .execute(&self.pool)
                 .await?;
+                if res.rows_affected() == 0 {
+                    return Err(RevokedGateway.into());
+                }
                 Ok((new_secret, existing.delivery_key))
             }
             None => {
@@ -536,6 +562,47 @@ impl Store {
                 .await?;
         Ok(res.rows_affected() > 0)
     }
+
+    /// Cascade-delete an instance in one transaction: buffered events, chat
+    /// bindings, platform routes, relay policy, secrets, and the gateway row.
+    /// Returns false when the id is unknown. Callers must close the instance's
+    /// live sessions FIRST (the row's absence doesn't kick an open socket).
+    ///
+    /// Seq-reuse note: deleting the row resets `next_seq`, so a later
+    /// re-registration under the same id restarts bufferIds at 1. That cannot
+    /// trigger the stale-ack deletion hazard the never-resetting counter
+    /// guards against: acks only advance the cursor when they match the
+    /// in-flight seq of the CURRENT session (relay_ws), and every session of
+    /// the old identity was closed before this ran.
+    pub async fn delete_gateway(&self, gateway_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        for sql in [
+            "DELETE FROM buffer_entries WHERE gateway_id = ?",
+            "DELETE FROM chat_routes WHERE gateway_id = ?",
+            "DELETE FROM relay_policies WHERE gateway_id = ?",
+            "DELETE FROM routes WHERE gateway_id = ?",
+        ] {
+            sqlx::query(sql).bind(gateway_id).execute(&mut *tx).await?;
+        }
+        let res = sqlx::query("DELETE FROM gateways WHERE gateway_id = ?")
+            .bind(gateway_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Retention cap (HRC_BUFFER_MAX_AGE_SECS): drop buffered events created
+    /// before `cutoff_unix`, across all gateways. Returns the purged count.
+    /// Safe against an in-flight drain: a purged pending entry's ack is a
+    /// no-op and the pump just fetches the next survivor.
+    pub async fn purge_buffer_older_than(&self, cutoff_unix: u64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM buffer_entries WHERE created_at < ?")
+            .bind(cutoff_unix as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
 }
 
 #[cfg(test)]
@@ -584,16 +651,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoke_and_reregister_clears_revocation() {
+    async fn revocation_is_terminal_until_delete() {
         let s = mem_store().await;
         s.register_gateway("gw1", "t1").await.unwrap();
         assert!(s.revoke_gateway("gw1").await.unwrap());
         assert!(s.get_gateway("gw1").await.unwrap().unwrap().revoked);
-        // Re-enrolling un-revokes with a fresh secret.
+        // Re-registering a revoked id is refused with the typed error (#15) —
+        // silently un-revoking would hand the old routes/buffer to the caller.
+        let err = s.register_gateway("gw1", "t1").await.unwrap_err();
+        assert!(err.downcast_ref::<RevokedGateway>().is_some());
+        assert!(s.get_gateway("gw1").await.unwrap().unwrap().revoked);
+        // Delete is the one reclaim path; after it the id registers fresh.
+        assert!(s.delete_gateway("gw1").await.unwrap());
         s.register_gateway("gw1", "t1").await.unwrap();
         assert!(!s.get_gateway("gw1").await.unwrap().unwrap().revoked);
         // Revoking an unknown gateway reports false.
         assert!(!s.revoke_gateway("ghost").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_cascades_every_table_and_resets_seq() {
+        let s = mem_store().await;
+        s.register_gateway("gw1", "t1").await.unwrap();
+        s.append_buffer("gw1", &serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        s.set_chat_route("discord", "chat1", "gw1").await.unwrap();
+        s.upsert_route("gw1", "discord", "bot1", &[]).await.unwrap();
+        // Non-default policy (require_address=false) so the cascade is visible.
+        s.set_relay_policy("gw1", "discord", false, &[], true)
+            .await
+            .unwrap();
+
+        assert!(s.delete_gateway("gw1").await.unwrap());
+        assert!(s.get_gateway("gw1").await.unwrap().is_none());
+        assert_eq!(s.buffer_len("gw1").await.unwrap(), 0);
+        assert!(s
+            .get_chat_route("discord", "chat1")
+            .await
+            .unwrap()
+            .is_none());
+        // Policy row gone ⇒ contract defaults come back.
+        let (require_address, scopes, allow_bots) =
+            s.get_relay_policy("gw1", "discord").await.unwrap();
+        assert!(require_address && scopes.is_empty() && !allow_bots);
+        // Unknown id → false.
+        assert!(!s.delete_gateway("gw1").await.unwrap());
+
+        // Re-registration starts a fresh identity: bufferIds restart at 1.
+        s.register_gateway("gw1", "t1").await.unwrap();
+        let (seq, _) = s
+            .append_buffer("gw1", &serde_json::json!({"n": 2}))
+            .await
+            .unwrap();
+        assert_eq!(seq, 1);
+    }
+
+    #[tokio::test]
+    async fn purge_honors_cutoff() {
+        let s = mem_store().await;
+        s.register_gateway("gw1", "t1").await.unwrap();
+        s.append_buffer("gw1", &serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        s.append_buffer("gw1", &serde_json::json!({"n": 2}))
+            .await
+            .unwrap();
+        // Cutoff in the past purges nothing; the drain cursor is untouched.
+        assert_eq!(
+            s.purge_buffer_older_than(now_unix() - 100).await.unwrap(),
+            0
+        );
+        assert_eq!(s.buffer_len("gw1").await.unwrap(), 2);
+        // Cutoff in the future purges everything and reports the count.
+        assert_eq!(s.purge_buffer_older_than(now_unix() + 10).await.unwrap(), 2);
+        assert!(s.next_unacked("gw1").await.unwrap().is_none());
+        // Seq stays monotonic across a purge (the counter never resets).
+        let (seq, _) = s
+            .append_buffer("gw1", &serde_json::json!({"n": 3}))
+            .await
+            .unwrap();
+        assert_eq!(seq, 3);
     }
 
     #[tokio::test]

@@ -25,6 +25,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/v1/enroll-tokens", post(admin_mint_enroll_token))
         .route("/admin/v1/instances", get(admin_list_instances))
         .route(
+            "/admin/v1/instances/{gateway_id}",
+            axum::routing::delete(admin_delete_instance),
+        )
+        .route(
             "/admin/v1/instances/{gateway_id}/revoke",
             post(admin_revoke),
         )
@@ -100,6 +104,13 @@ async fn relay_enroll(State(state): State<AppState>, Json(body): Json<EnrollBody
     };
     let (secret, delivery_key) = match state.store.register_gateway(gateway_id, &tenant).await {
         Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<crate::store::RevokedGateway>().is_some() => {
+            warn!(gateway_id, "enroll: refused for revoked id");
+            return error_response(
+                StatusCode::CONFLICT,
+                "gatewayId is revoked; delete the instance to reuse it",
+            );
+        }
         Err(err) => {
             warn!(%err, gateway_id, "enroll: register failed");
             return error_response(
@@ -170,6 +181,13 @@ async fn relay_provision(
     let tenant = state.cfg.tenant.clone();
     let (secret, delivery_key) = match state.store.register_gateway(gateway_id, &tenant).await {
         Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<crate::store::RevokedGateway>().is_some() => {
+            warn!(gateway_id, "provision: refused for revoked id");
+            return error_response(
+                StatusCode::CONFLICT,
+                "gatewayId is revoked; delete the instance to reuse it",
+            );
+        }
         Err(err) => {
             warn!(%err, gateway_id, "provision: register failed");
             return error_response(
@@ -313,7 +331,41 @@ async fn admin_revoke(
             Json(json!({ "revoked": true, "closedSessions": closed })).into_response()
         }
         Err(err) => {
-            warn!(%err, "revoke failed");
+            warn!(%err, gateway_id, "revoke failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
+    }
+}
+
+/// `DELETE /admin/v1/instances/{id}` — deprovision: close live sessions with
+/// 4401, then cascade-purge the instance (buffer, chat bindings, routes,
+/// policy, secrets, row). The ONLY path that reclaims a revoked id (#15/#16).
+async fn admin_delete_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(gateway_id): Path<String>,
+) -> Response {
+    if let Some(resp) = admin_denied(&state, &headers) {
+        return resp;
+    }
+    // Sockets first: an open session must not outlive (or race a drain
+    // against) the purge of its backing rows.
+    let sessions = state.sessions_for(&gateway_id);
+    let closed = sessions.len();
+    for session in sessions {
+        let _ = session
+            .tx
+            .send(SessionCommand::Close(CLOSE_UNAUTHORIZED))
+            .await;
+    }
+    match state.store.delete_gateway(&gateway_id).await {
+        Ok(false) => error_response(StatusCode::NOT_FOUND, "unknown gateway"),
+        Ok(true) => {
+            info!(gateway_id, closed, "gateway deleted (cascade purge)");
+            Json(json!({ "deleted": true, "closedSessions": closed })).into_response()
+        }
+        Err(err) => {
+            warn!(%err, gateway_id, "delete failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error")
         }
     }

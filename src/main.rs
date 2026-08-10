@@ -13,6 +13,7 @@ async fn main() -> Result<()> {
     let listen = cfg.listen.clone();
     let (state, router) = hermes_relay_connector::build(cfg).await?;
     hermes_relay_connector::spawn_discord_ingress(&state);
+    hermes_relay_connector::spawn_buffer_retention(&state);
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(%listen, "hermes-relay-connector listening");
