@@ -29,24 +29,40 @@ impl TestServer {
     /// Server on a specific database path — reuse the path across instances to
     /// simulate a connector restart (the durable-buffer obligation).
     pub async fn start_with_db(db_path: &str) -> Self {
-        let cfg = hermes_relay_connector::config::Config {
+        Self::start_configured(db_path, |_| {}).await
+    }
+
+    /// Server with test-specific config tweaks applied on top of the defaults.
+    pub async fn start_configured(
+        db_path: &str,
+        tweak: impl FnOnce(&mut hermes_relay_connector::config::Config),
+    ) -> Self {
+        let mut cfg = hermes_relay_connector::config::Config {
             listen: "127.0.0.1:0".into(),
+            admin_listen: None,
             db_path: db_path.into(),
             admin_token: ADMIN_TOKEN.into(),
             provision_token: Some(PROVISION_TOKEN.into()),
+            provision_new_only: false,
             tenant: "test-tenant".into(),
             wake_cooldown_secs: 60,
             discord_token: None,
             default_gateway: None,
             buffer_max_age_secs: 0,
         };
+        tweak(&mut cfg);
         let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let serve_task = tokio::spawn(async move {
-            axum::serve(listener, router).await.expect("serve");
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("serve");
         });
         Self {
             base: format!("http://{addr}"),

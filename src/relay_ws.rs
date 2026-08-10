@@ -55,12 +55,22 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<String, &
         .map(str::trim)
         .ok_or("missing bearer")?;
     let gateway_id = auth::peek_payload(token).ok_or("malformed token")?;
-    let record = state
+    let record = match state
         .store
         .get_gateway(&gateway_id)
         .await
         .map_err(|_| "store error")?
-        .ok_or("unknown gateway")?;
+    {
+        Some(record) => record,
+        None => {
+            // #21: burn one HMAC against a dummy secret so an unknown id
+            // costs the same as a known-id-bad-signature — response timing
+            // must not enumerate which gateway ids exist.
+            let dummy = ["dummy-secret-timing-equalizer".to_string()];
+            let _ = auth::verify_token(token, &dummy, now_unix());
+            return Err("unknown gateway");
+        }
+    };
     if record.revoked {
         return Err("revoked");
     }

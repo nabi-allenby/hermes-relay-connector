@@ -73,12 +73,14 @@ The gateway now dials out to the connector, handshakes, and your Discord bot tal
 
 | Env | Default | Meaning |
 |---|---|---|
-| `HRC_ADMIN_TOKEN` | *(required)* | Bearer guarding `/admin/v1/*` and the echo test API. |
+| `HRC_ADMIN_TOKEN` / `_FILE` | *(required)* | Bearer guarding `/admin/v1/*` and the echo test API (file form preferred — the value never enters a process environment). |
 | `HRC_LISTEN` | `127.0.0.1:8420` | Listen address (the Docker image defaults to `0.0.0.0:8420`). |
+| `HRC_ADMIN_LISTEN` | *(unset)* | Optional second bind for the operator plane (`/admin/v1/*`, `/relay/provision`, echo API) so it can be firewalled separately from the gateway-facing listener. Unset ⇒ everything on `HRC_LISTEN`. |
 | `HRC_DB` | `hrc.db` | SQLite path (Docker: `/data/hrc.db`; keep it on a volume). |
 | `HRC_DISCORD_TOKEN` / `HRC_DISCORD_TOKEN_FILE` | *(unset)* | Discord bot token (file form preferred). Unset ⇒ Discord adapter disabled; the echo test platform still runs. |
 | `HRC_DEFAULT_GATEWAY` | *(unset)* | Gateway receiving chats with no explicit route. Unset ⇒ single registered gateway, else fail-closed drop. |
-| `HRC_PROVISION_TOKEN` | *(unset)* | Pre-shared bearer enabling `/relay/provision`. Unset ⇒ endpoint disabled (use enrollment). |
+| `HRC_PROVISION_TOKEN` / `_FILE` | *(unset)* | Pre-shared bearer enabling `/relay/provision`. Unset ⇒ endpoint disabled (use enrollment). |
+| `HRC_PROVISION_NEW_ONLY` | `false` | When `true`, provision may **create** gateway ids but not rotate existing ones (`409`) — a leaked provision token can't hijack live instances. |
 | `HRC_TENANT` | `default` | Tenant label for enrollments (single-tenant mode). |
 | `HRC_WAKE_COOLDOWN_SECS` | `60` | Min seconds between wake pokes per instance. |
 | `HRC_BUFFER_MAX_AGE_SECS` | `1209600` (14 days) | Retention cap for undelivered buffered events; older entries are purged hourly (bounds disk growth and at-rest message exposure for gateways that never return). `0` disables. |
@@ -110,6 +112,13 @@ Discord bot setup (Developer Portal): enable **Server Members** + **Message Cont
 - **Relevance** (§7.3): DMs always deliver; multi-party channels require @mention or reply-to-bot unless the gateway's declared policy waives it. Bot authors are dropped by default.
 - **Revocation is terminal**: matching the client's 4401 latch, no provisioning path can silently resurrect a revoked id (that would hand its chat bindings and undelivered backlog to the new holder). Reclaiming an id requires the explicit admin `DELETE`, which destroys that state first.
 - **Chunking**: the relay lane's long non-streamed replies are split into ≤2000-char Discord messages at word boundaries by the connector (the gateway-side adapter deliberately doesn't chunk).
+
+## Security notes
+
+- **Audit log**: every auth-gated mutation (and every denial) on the admin/enroll/provision planes emits a structured `target: "audit"` tracing line with method, path, source IP, and status. Failed auth is throttled per source IP (10 failures/60s → `429`).
+- **The returned `deliveryKey` is inert**: contract §6.1 retired signed inbound delivery (inbound rides the authenticated WS). It is issued for forward-compat and verified by nothing.
+- **SQLite stores gateway secrets and buffered message bodies in plaintext by design** — HMAC verification needs raw secrets, and buffered events must replay verbatim. Encryption at rest is the deployment's job: put `HRC_DB` on an encrypted volume. (Undelivered bodies are additionally bounded by `HRC_BUFFER_MAX_AGE_SECS`.)
+- Docker/K8s: prefer the `*_FILE` credential forms (mounted secrets) over env vars, and set `HRC_ADMIN_LISTEN` so network policy can wall off the operator plane.
 
 ## Deviations from the upstream deployment model (v0.1.0)
 

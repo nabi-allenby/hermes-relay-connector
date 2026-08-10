@@ -14,13 +14,29 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-pub fn router(state: AppState) -> Router {
+/// Everything a GATEWAY talks to: the relay WS, enrollment, and its policy
+/// declaration. This is the surface that must stay reachable from agent
+/// networks.
+pub fn gateway_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/relay", get(relay_ws::relay_upgrade))
         .route("/relay/enroll", post(relay_enroll))
-        .route("/relay/provision", post(relay_provision))
         .route("/relay/policy", post(relay_policy))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit_and_throttle,
+        ))
+        .with_state(state)
+}
+
+/// The OPERATOR plane (#18): admin API, provision, and the echo test API.
+/// With `HRC_ADMIN_LISTEN` set this binds separately so network policy can
+/// firewall it away from agent networks; unset, it merges onto the main
+/// listener (single-listener compatibility).
+pub fn admin_router(state: AppState) -> Router {
+    Router::new()
+        .route("/relay/provision", post(relay_provision))
         .route(
             "/admin/v1/routes",
             post(admin_set_route).get(admin_list_routes),
@@ -41,7 +57,67 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/echo/inbound", post(echo_inbound))
         .route("/echo/outbox", get(echo_outbox).delete(echo_outbox_clear))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit_and_throttle,
+        ))
         .with_state(state)
+}
+
+/// Single-listener router: gateway surface + operator plane merged (the
+/// default when `HRC_ADMIN_LISTEN` is unset).
+pub fn router(state: AppState) -> Router {
+    gateway_router(state.clone()).merge(admin_router(state))
+}
+
+/// #20/#21: audit log + failed-auth throttle for the credentialed planes.
+/// Logs every auth-gated mutation (and every denial, including on reads)
+/// with method, path, source, and outcome under `target: "audit"`; answers
+/// 429 to sources that burned their failed-auth budget. The relay WS and
+/// healthz pass through untouched.
+async fn audit_and_throttle(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let audited = path.starts_with("/admin/")
+        || path.starts_with("/echo/")
+        || path == "/relay/enroll"
+        || path == "/relay/provision"
+        || path == "/relay/policy";
+    if !audited {
+        return next.run(req).await;
+    }
+    let method = req.method().clone();
+    let source = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    if state.auth_throttled(&source) {
+        info!(target: "audit", %method, path, source, outcome = "throttled", "admin-plane request");
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed auth attempts; retry later",
+        );
+    }
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        state.note_auth_failure(&source);
+    }
+    if method != axum::http::Method::GET
+        || status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+    {
+        info!(
+            target: "audit",
+            %method, path, source, status = status.as_u16(),
+            "admin-plane request"
+        );
+    }
+    resp
 }
 
 async fn healthz() -> &'static str {
@@ -184,6 +260,27 @@ async fn relay_provision(
             StatusCode::BAD_REQUEST,
             "gatewayId and platform are required",
         );
+    }
+    // #19: in create-only mode a leaked provision token cannot rotate (and so
+    // hijack) an existing instance — it can only mint new ids.
+    if state.cfg.provision_new_only {
+        match state.store.get_gateway(gateway_id).await {
+            Ok(Some(_)) => {
+                warn!(
+                    gateway_id,
+                    "provision: refused (create-only mode, id exists)"
+                );
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "gatewayId already exists (HRC_PROVISION_NEW_ONLY: provision may only create)",
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(%err, gateway_id, "provision: store error");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store error");
+            }
+        }
     }
     let tenant = state.cfg.tenant.clone();
     let (secret, delivery_key) = match state.store.register_gateway(gateway_id, &tenant).await {
