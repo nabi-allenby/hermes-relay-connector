@@ -42,3 +42,26 @@ pub fn spawn_discord_ingress(state: &state::AppState) {
         tokio::spawn(discord.run_ingress(state.clone(), token));
     }
 }
+
+/// Start the buffer retention sweeper (HRC_BUFFER_MAX_AGE_SECS): purge
+/// undelivered buffered events older than the cap, at startup and hourly.
+/// No-op when the cap is 0.
+pub fn spawn_buffer_retention(state: &state::AppState) {
+    let max_age = state.cfg.buffer_max_age_secs;
+    if max_age == 0 {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let period = std::time::Duration::from_secs(3600.min(max_age.max(1)));
+        loop {
+            let cutoff = store::now_unix().saturating_sub(max_age);
+            match state.store.purge_buffer_older_than(cutoff).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(purged = n, max_age, "buffer retention purge"),
+                Err(err) => tracing::warn!(%err, "buffer retention purge failed"),
+            }
+            tokio::time::sleep(period).await;
+        }
+    });
+}

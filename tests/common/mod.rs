@@ -38,6 +38,7 @@ impl TestServer {
             wake_cooldown_secs: 60,
             discord_token: None,
             default_gateway: None,
+            buffer_max_age_secs: 0,
         };
         let (_state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

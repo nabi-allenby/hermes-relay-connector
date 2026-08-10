@@ -30,6 +30,11 @@ pub struct Config {
     /// (`HRC_DEFAULT_GATEWAY`). Unset ⇒ fall back to the single connected
     /// gateway, else drop (fail-closed, logged).
     pub default_gateway: Option<String>,
+    /// Retention cap for undelivered buffered events in seconds
+    /// (`HRC_BUFFER_MAX_AGE_SECS`). Entries older than this are purged
+    /// periodically — bounding disk growth and the at-rest exposure window of
+    /// message bodies for gateways that never reconnect. 0 disables the cap.
+    pub buffer_max_age_secs: u64,
 }
 
 fn load_discord_token() -> Option<String> {
@@ -85,6 +90,10 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            buffer_max_age_secs: std::env::var("HRC_BUFFER_MAX_AGE_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(14 * 24 * 3600),
         })
     }
 }
