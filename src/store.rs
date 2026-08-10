@@ -485,6 +485,48 @@ impl Store {
         Ok(())
     }
 
+    /// All chat→gateway bindings, optionally filtered to one gateway (#12).
+    /// A stateless external controller reconciles its worldview from this.
+    pub async fn list_chat_routes(
+        &self,
+        gateway_id: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let rows = match gateway_id {
+            Some(gw) => {
+                sqlx::query(
+                    "SELECT platform, chat_id, gateway_id FROM chat_routes
+                     WHERE gateway_id = ? ORDER BY platform, chat_id",
+                )
+                .bind(gw)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT platform, chat_id, gateway_id FROM chat_routes
+                     ORDER BY platform, chat_id",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("platform"), r.get("chat_id"), r.get("gateway_id")))
+            .collect())
+    }
+
+    /// Remove one chat binding; the chat falls back to default-gateway /
+    /// fail-closed resolution. Returns false when no such binding exists.
+    pub async fn delete_chat_route(&self, platform: &str, chat_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM chat_routes WHERE platform = ? AND chat_id = ?")
+            .bind(platform)
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn get_chat_route(&self, platform: &str, chat_id: &str) -> Result<Option<String>> {
         let row =
             sqlx::query("SELECT gateway_id FROM chat_routes WHERE platform = ? AND chat_id = ?")

@@ -97,6 +97,7 @@ impl SessionCtx {
             Ok(Some((seq, event))) => {
                 self.pending = Some(seq);
                 self.live_ok = false;
+                self.state.touch_inbound(&self.gateway_id);
                 out.push(ConnectorFrame::Inbound {
                     event,
                     buffer_id: Some(seq.to_string()),
@@ -120,6 +121,7 @@ impl SessionCtx {
     /// durably buffered otherwise.
     async fn deliver(&mut self, event: Value, out: &mut Vec<ConnectorFrame>) {
         if self.live_ok && !self.idle_flipped && self.pending.is_none() {
+            self.state.touch_inbound(&self.gateway_id);
             out.push(ConnectorFrame::Inbound {
                 event,
                 buffer_id: None,
@@ -181,6 +183,7 @@ impl SessionCtx {
                 platform,
                 ..
             } => {
+                self.state.touch_outbound(&self.gateway_id);
                 // Per-frame egress platform tag, falling back to the session's
                 // default (first hello'd) identity — Phase 1.5 semantics.
                 let target = platform
