@@ -1,6 +1,6 @@
 [package]
 name = "hermes-relay-connector"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "A community-built, open-source connector for Hermes Relay (relay-connector-contract v1). Not affiliated with Nous Research."
