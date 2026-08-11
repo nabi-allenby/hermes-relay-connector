@@ -303,6 +303,89 @@ pub async fn restart_session(state: &AppState, user_id: &str) -> RestartOutcome 
     }
 }
 
+/// What `/dashboard` did, for the ephemeral reply.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DashboardOutcome {
+    /// The pod was poked awake; `url` is the user's dashboard link.
+    Ready {
+        url: String,
+    },
+    /// `HRC_DASHBOARD_URL_TEMPLATE` is unset — nothing to hand out.
+    NotConfigured,
+    NotFound,
+    Failed,
+}
+
+/// Wake the user's session and hand back its dashboard URL. Idle sessions
+/// get suspended, so a suspended pod's dashboard would be a dead 503 —
+/// issue #2 (hermes-private-cluster): pre-wake before handing out the
+/// dashboard URL. The LM's `POST /wake/{session}` is unauthenticated by
+/// design (no bearer guard; 200 `{"ok":true}`, 404 `{"error":"unknown
+/// session"}`), but the bearer is attached anyway when configured, matching
+/// the sibling commands.
+pub async fn dashboard_session(state: &AppState, user_id: &str) -> DashboardOutcome {
+    let gateway_id = session_id_for(user_id);
+    // No template ⇒ nothing to hand out; don't bother waking the pod.
+    let Some(template) = state.cfg.dashboard_url_template.clone() else {
+        return DashboardOutcome::NotConfigured;
+    };
+    let Some(lm_url) = state.cfg.lm_url.clone() else {
+        warn!("dashboard requested but HRC_LM_URL is unset");
+        return DashboardOutcome::Failed;
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(%err, "dashboard: http client build failed");
+            return DashboardOutcome::Failed;
+        }
+    };
+    let mut req = client.post(format!("{lm_url}/wake/{gateway_id}"));
+    if let Some(token) = &state.cfg.lm_token {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().as_u16() == 200 => {
+            info!(gateway_id, user_id, "dashboard: session woken");
+            state
+                .metrics
+                .note_provision(crate::metrics::ProvisionOutcomeMetric::Woken);
+            DashboardOutcome::Ready {
+                url: template.replace("{session}", &gateway_id),
+            }
+        }
+        Ok(resp) if resp.status().as_u16() == 404 => {
+            info!(gateway_id, user_id, "dashboard: no such session");
+            DashboardOutcome::NotFound
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let excerpt: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect();
+            warn!(%status, excerpt, gateway_id, "dashboard: lifecycle-manager refused wake");
+            state
+                .metrics
+                .note_provision(crate::metrics::ProvisionOutcomeMetric::Failed);
+            DashboardOutcome::Failed
+        }
+        Err(err) => {
+            warn!(%err, gateway_id, "dashboard: lifecycle-manager unreachable");
+            state
+                .metrics
+                .note_provision(crate::metrics::ProvisionOutcomeMetric::Failed);
+            DashboardOutcome::Failed
+        }
+    }
+}
+
 /// Remove this chat's binding — only if it points at the user's own session.
 pub async fn unbind_chat(state: &AppState, user_id: &str, chat_id: &str) -> Result<(), String> {
     let gateway_id = session_id_for(user_id);

@@ -57,6 +57,7 @@ impl TestServer {
             provision_idle_secs: 1800,
             provision_ttl_secs: 0,
             allowed_users: Vec::new(),
+            dashboard_url_template: None,
         };
         tweak(&mut cfg);
         let (state, router) = hermes_relay_connector::build(cfg).await.expect("build app");

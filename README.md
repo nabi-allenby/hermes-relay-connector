@@ -86,11 +86,12 @@ The gateway now dials out to the connector, handshakes, and your Discord bot tal
 | `HRC_BUFFER_MAX_AGE_SECS` | `1209600` (14 days) | Retention cap for undelivered buffered events; older entries are purged hourly (bounds disk growth and at-rest message exposure for gateways that never return). `0` disables. |
 | `HRC_DISABLE_THREAD_OPS` | `false` | When `true`, the `thread_create`/`thread_rename` ops are neither advertised nor executed (structured decline) — for servers that don't want agent-created threads. |
 | `HRC_ALLOWED_USERS` | *(unset)* | Comma-separated Discord user ids allowed to talk to the bot at all; anyone else's messages are dropped at ingress. Unset ⇒ no author gate. |
-| `HRC_DISCORD_PROVISION` | `false` | Enable the `/provision`, `/bind`, `/unbind`, `/deprovision`, `/restart` slash commands: allowlisted users create their own agent session (`s-dc-<user id>`) through the lifecycle-manager and bind chats to it. Also switches routing to **strict binding-only** — an unbound chat is dropped, never routed to another user's gateway. Requires `HRC_LM_URL`. |
+| `HRC_DISCORD_PROVISION` | `false` | Enable the `/provision`, `/bind`, `/unbind`, `/deprovision`, `/restart`, `/dashboard` slash commands: allowlisted users create their own agent session (`s-dc-<user id>`) through the lifecycle-manager and bind chats to it. Also switches routing to **strict binding-only** — an unbound chat is dropped, never routed to another user's gateway. Requires `HRC_LM_URL`. |
 | `HRC_LM_URL` | *(unset)* | Lifecycle-manager base URL (e.g. `http://hermes-lifecycle-manager:8080`) for self-provisioning. |
 | `HRC_LM_TOKEN` / `_FILE` | *(unset)* | Bearer for the LM's optional `/v1/*` guard. |
 | `HRC_PROVISION_IDLE_SECS` | `1800` | Idle timeout handed to self-provisioned sessions. |
 | `HRC_PROVISION_TTL_SECS` | `0` | TTL handed to self-provisioned sessions (`0` = none). |
+| `HRC_DASHBOARD_URL_TEMPLATE` | *(unset)* | Per-session dashboard URL template for `/dashboard`, with a literal `{session}` placeholder (e.g. `https://{session}.agents.example.com`). Unset ⇒ the command reports desktop access as not configured. |
 
 Self-provisioning flow (`HRC_DISCORD_PROVISION=1`): the operator allowlists user
 ids via `HRC_ALLOWED_USERS`; an allowlisted user DMs the bot `/provision` to get
@@ -100,7 +101,10 @@ server channel to attach that channel to their agent (`/unbind` detaches).
 and its home-directory PVC (memory) survive, only the pod is torn down and
 recreated fresh; useful when an agent looks stuck. `/deprovision` is the
 opposite: it permanently destroys the agent, its claim, and its home
-directory (`confirm: true` is a required option — there is no undo). Replies
+directory (`confirm: true` is a required option — there is no undo).
+`/dashboard` hands out the user's dashboard link from
+`HRC_DASHBOARD_URL_TEMPLATE` — poking the lifecycle-manager's wake endpoint
+first, so a suspended pod is already booting when the link is clicked. Replies
 are ephemeral. Note that binding is per-chat: everyone allowlisted in a
 bound channel talks to that channel's agent.
 

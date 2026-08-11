@@ -27,6 +27,7 @@ async fn split_listeners_isolate_the_admin_plane() {
         provision_idle_secs: 1800,
         provision_ttl_secs: 0,
         allowed_users: Vec::new(),
+        dashboard_url_template: None,
     };
     let (state, _merged) = hermes_relay_connector::build(cfg).await.expect("build");
     let gateway = hermes_relay_connector::http_api::gateway_router(state.clone());

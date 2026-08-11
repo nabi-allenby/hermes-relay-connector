@@ -81,6 +81,7 @@ pub enum ProvisionOutcomeMetric {
     Rebound,
     Deprovisioned,
     Restarted,
+    Woken,
     Denied,
     Failed,
 }
@@ -92,6 +93,7 @@ impl ProvisionOutcomeMetric {
             ProvisionOutcomeMetric::Rebound => "rebound",
             ProvisionOutcomeMetric::Deprovisioned => "deprovisioned",
             ProvisionOutcomeMetric::Restarted => "restarted",
+            ProvisionOutcomeMetric::Woken => "woken",
             ProvisionOutcomeMetric::Denied => "denied",
             ProvisionOutcomeMetric::Failed => "failed",
         }

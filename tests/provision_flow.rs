@@ -9,8 +9,9 @@ use axum::extract::{Path, State};
 use axum::routing::{delete, post};
 use hermes_relay_connector::deliver::{resolve_gateway, resolve_gateway_strict};
 use hermes_relay_connector::provision::{
-    bind_chat, deprovision_session, provision_session, restart_session, session_id_for,
-    unbind_chat, user_allowed, DeprovisionOutcome, ProvisionOutcome, RestartOutcome,
+    bind_chat, dashboard_session, deprovision_session, provision_session, restart_session,
+    session_id_for, unbind_chat, user_allowed, DashboardOutcome, DeprovisionOutcome,
+    ProvisionOutcome, RestartOutcome,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ struct MockLm {
     deleted: Mutex<Vec<String>>,
     restart_status: Mutex<u16>,
     restarted: Mutex<Vec<String>>,
+    wake_status: Mutex<u16>,
+    woken: Mutex<Vec<String>>,
     connector_base: String,
     http: reqwest::Client,
 }
@@ -113,6 +116,20 @@ async fn restart_session_handler(
     )
 }
 
+async fn wake_session_handler(
+    State(lm): State<Arc<MockLm>>,
+    Path(id): Path<String>,
+) -> (axum::http::StatusCode, String) {
+    let status = *lm.wake_status.lock().unwrap();
+    if status == 200 {
+        lm.woken.lock().unwrap().push(id);
+    }
+    (
+        axum::http::StatusCode::from_u16(status).unwrap(),
+        "{}".into(),
+    )
+}
+
 async fn start_mock_lm(connector_base: String) -> (Arc<MockLm>, String) {
     let lm = Arc::new(MockLm {
         requests: Mutex::new(Vec::new()),
@@ -121,6 +138,8 @@ async fn start_mock_lm(connector_base: String) -> (Arc<MockLm>, String) {
         deleted: Mutex::new(Vec::new()),
         restart_status: Mutex::new(200),
         restarted: Mutex::new(Vec::new()),
+        wake_status: Mutex::new(200),
+        woken: Mutex::new(Vec::new()),
         connector_base,
         http: reqwest::Client::new(),
     });
@@ -128,6 +147,7 @@ async fn start_mock_lm(connector_base: String) -> (Arc<MockLm>, String) {
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/{id}", delete(delete_session))
         .route("/v1/sessions/{id}/restart", post(restart_session_handler))
+        .route("/wake/{id}", post(wake_session_handler))
         .with_state(lm.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -440,4 +460,69 @@ async fn restart_failure_is_reported_and_nondestructive() {
         resolve_gateway_strict(&state, "discord", "dm-chat-8", None).await,
         Some("s-dc-777".to_string())
     );
+}
+
+/// /dashboard pre-wakes the pod through the LM's unauthenticated wake
+/// endpoint BEFORE handing out the URL — issue #2 (hermes-private-cluster):
+/// a suspended pod's dashboard would be a dead 503 otherwise.
+#[tokio::test]
+async fn dashboard_wakes_the_pod_and_returns_the_url() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        cfg.dashboard_url_template = Some("https://{session}.example.test".into());
+        server.state.with_config(cfg)
+    };
+
+    assert_eq!(
+        dashboard_session(&state, "777").await,
+        DashboardOutcome::Ready {
+            url: "https://s-dc-777.example.test".to_string()
+        }
+    );
+    assert_eq!(lm.woken.lock().unwrap().as_slice(), ["s-dc-777"]);
+}
+
+/// /dashboard on a nonexistent session reports NotFound (LM wake ⇒ 404).
+#[tokio::test]
+async fn dashboard_without_a_session_is_not_found() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        cfg.dashboard_url_template = Some("https://{session}.example.test".into());
+        server.state.with_config(cfg)
+    };
+    *lm.wake_status.lock().unwrap() = 404;
+
+    assert_eq!(
+        dashboard_session(&state, "777").await,
+        DashboardOutcome::NotFound
+    );
+}
+
+/// No `HRC_DASHBOARD_URL_TEMPLATE` ⇒ NotConfigured, and the LM is never
+/// poked — there is nothing to hand out, so waking would be pure waste.
+#[tokio::test]
+async fn dashboard_unconfigured_template_short_circuits() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        cfg.dashboard_url_template = None;
+        server.state.with_config(cfg)
+    };
+
+    assert_eq!(
+        dashboard_session(&state, "777").await,
+        DashboardOutcome::NotConfigured
+    );
+    assert!(lm.woken.lock().unwrap().is_empty());
 }
