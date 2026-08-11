@@ -12,6 +12,7 @@ pub mod discord;
 pub mod http_api;
 pub mod metrics;
 pub mod protocol;
+pub mod provision;
 pub mod relay_ws;
 pub mod state;
 pub mod store;

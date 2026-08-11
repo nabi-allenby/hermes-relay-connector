@@ -51,6 +51,12 @@ impl TestServer {
             default_gateway: None,
             buffer_max_age_secs: 0,
             disable_thread_ops: false,
+            lm_url: None,
+            lm_token: None,
+            discord_provision: false,
+            provision_idle_secs: 1800,
+            provision_ttl_secs: 0,
+            allowed_users: Vec::new(),
         };
         tweak(&mut cfg);
         let (state, router) = hermes_relay_connector::build(cfg).await.expect("build app");

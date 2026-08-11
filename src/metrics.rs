@@ -74,6 +74,26 @@ impl WakeOutcome {
     }
 }
 
+/// Self-provisioning outcomes (`hrc_provisions_total{outcome}`).
+#[derive(Clone, Copy)]
+pub enum ProvisionOutcomeMetric {
+    Created,
+    Rebound,
+    Denied,
+    Failed,
+}
+
+impl ProvisionOutcomeMetric {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProvisionOutcomeMetric::Created => "created",
+            ProvisionOutcomeMetric::Rebound => "rebound",
+            ProvisionOutcomeMetric::Denied => "denied",
+            ProvisionOutcomeMetric::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Metrics {
     /// Inbound events accepted from platforms (live or buffered).
@@ -81,6 +101,8 @@ pub struct Metrics {
     /// Outbound actions executed, keyed by op (`send`, `edit`, …).
     outbound_actions: Mutex<HashMap<String, u64>>,
     wake_pokes: Mutex<HashMap<&'static str, u64>>,
+    /// `/provision` command outcomes.
+    provisions: Mutex<HashMap<&'static str, u64>>,
     /// Failed static-bearer auth attempts (the audit/throttle planes).
     pub auth_failures: AtomicU64,
     /// Discord shard state: 1 after READY, 0 on shard errors / not configured.
@@ -123,6 +145,15 @@ impl Metrics {
     pub fn note_wake(&self, outcome: WakeOutcome) {
         *self
             .wake_pokes
+            .lock()
+            .expect("metrics lock")
+            .entry(outcome.as_str())
+            .or_default() += 1;
+    }
+
+    pub fn note_provision(&self, outcome: ProvisionOutcomeMetric) {
+        *self
+            .provisions
             .lock()
             .expect("metrics lock")
             .entry(outcome.as_str())
@@ -175,6 +206,12 @@ impl Metrics {
         for (outcome, n) in self.wake_pokes.lock().expect("metrics lock").iter() {
             out.push_str(&format!(
                 "hrc_wake_pokes_total{{outcome=\"{outcome}\"}} {n}\n"
+            ));
+        }
+        out.push_str("# TYPE hrc_provisions_total counter\n");
+        for (outcome, n) in self.provisions.lock().expect("metrics lock").iter() {
+            out.push_str(&format!(
+                "hrc_provisions_total{{outcome=\"{outcome}\"}} {n}\n"
             ));
         }
         out.push_str("# TYPE hrc_auth_failures_total counter\n");

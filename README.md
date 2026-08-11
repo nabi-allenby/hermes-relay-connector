@@ -85,6 +85,19 @@ The gateway now dials out to the connector, handshakes, and your Discord bot tal
 | `HRC_WAKE_COOLDOWN_SECS` | `60` | Min seconds between wake pokes per instance. |
 | `HRC_BUFFER_MAX_AGE_SECS` | `1209600` (14 days) | Retention cap for undelivered buffered events; older entries are purged hourly (bounds disk growth and at-rest message exposure for gateways that never return). `0` disables. |
 | `HRC_DISABLE_THREAD_OPS` | `false` | When `true`, the `thread_create`/`thread_rename` ops are neither advertised nor executed (structured decline) — for servers that don't want agent-created threads. |
+| `HRC_ALLOWED_USERS` | *(unset)* | Comma-separated Discord user ids allowed to talk to the bot at all; anyone else's messages are dropped at ingress. Unset ⇒ no author gate. |
+| `HRC_DISCORD_PROVISION` | `false` | Enable the `/provision`, `/bind`, `/unbind` slash commands: allowlisted users create their own agent session (`s-dc-<user id>`) through the lifecycle-manager and bind chats to it. Also switches routing to **strict binding-only** — an unbound chat is dropped, never routed to another user's gateway. Requires `HRC_LM_URL`. |
+| `HRC_LM_URL` | *(unset)* | Lifecycle-manager base URL (e.g. `http://hermes-hlm:8080`) for self-provisioning. |
+| `HRC_LM_TOKEN` / `_FILE` | *(unset)* | Bearer for the LM's optional `/v1/*` guard. |
+| `HRC_PROVISION_IDLE_SECS` | `1800` | Idle timeout handed to self-provisioned sessions. |
+| `HRC_PROVISION_TTL_SECS` | `0` | TTL handed to self-provisioned sessions (`0` = none). |
+
+Self-provisioning flow (`HRC_DISCORD_PROVISION=1`): the operator allowlists user
+ids via `HRC_ALLOWED_USERS`; an allowlisted user DMs the bot `/provision` to get
+their own agent (fresh pod, DM bound automatically), then runs `/bind` inside a
+server channel to attach that channel to their agent (`/unbind` detaches).
+Replies are ephemeral. Note that binding is per-chat: everyone allowlisted in a
+bound channel talks to that channel's agent.
 
 Discord bot setup (Developer Portal): enable **Server Members** + **Message Content** intents; invite with the `bot` + `applications.commands` scopes and View Channels / Send Messages (+Threads) / Read History / Embed Links / Attach Files / Add Reactions permissions.
 
