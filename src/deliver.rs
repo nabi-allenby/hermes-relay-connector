@@ -94,6 +94,29 @@ pub fn maybe_wake(state: &AppState, record: &GatewayRecord) {
     });
 }
 
+/// STRICT resolution: explicit route binding only (the chat, then its parent
+/// channel for thread messages) — no default-gateway or single-gateway
+/// fallback. Used when Discord self-provisioning is enabled, where falling
+/// back would deliver one user's messages to another user's agent.
+pub async fn resolve_gateway_strict(
+    state: &AppState,
+    platform: &str,
+    chat_id: &str,
+    parent_chat_id: Option<&str>,
+) -> Option<String> {
+    for key in std::iter::once(chat_id).chain(parent_chat_id) {
+        match state.store.get_chat_route(platform, key).await {
+            Ok(Some(gw)) => return Some(gw),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(%err, "chat route lookup failed");
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// Resolve which gateway a platform chat belongs to: explicit route binding
 /// (the chat itself, then its parent channel for thread messages, #31) →
 /// configured default → the single registered gateway → fail-closed None.

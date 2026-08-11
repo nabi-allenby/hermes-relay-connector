@@ -49,6 +49,26 @@ pub struct Config {
     /// (structured decline) — for servers that don't want agent-created
     /// threads. Unset ⇒ thread ops enabled.
     pub disable_thread_ops: bool,
+    /// Lifecycle-manager base URL (`HRC_LM_URL`, e.g. `http://hermes-hlm:8080`).
+    /// Required when auto-provision is enabled; unused otherwise.
+    pub lm_url: Option<String>,
+    /// Optional bearer for the LM's `/v1/*` guard (`HRC_LM_TOKEN` /
+    /// `HRC_LM_TOKEN_FILE`, matching the chart's `lifecycleManager.apiTokenSecret`).
+    pub lm_token: Option<String>,
+    /// `HRC_DISCORD_PROVISION`: enable the `/provision`, `/bind` and
+    /// `/unbind` slash commands — allowlisted users create their own agent
+    /// session (id `s-dc-<user>`) through the lifecycle-manager and bind
+    /// chats to it. Also switches DM routing to STRICT binding-only: an
+    /// unbound DM is dropped, never routed to another user's gateway.
+    pub discord_provision: bool,
+    /// Idle timeout handed to self-provisioned sessions (seconds).
+    pub provision_idle_secs: u64,
+    /// TTL handed to self-provisioned sessions (seconds; 0 = no TTL).
+    pub provision_ttl_secs: u64,
+    /// `HRC_ALLOWED_USERS`: comma-separated Discord user ids allowed to talk
+    /// to the bot at all (messages from anyone else are dropped at ingress)
+    /// and to use the provisioning commands. Empty ⇒ no author gate.
+    pub allowed_users: Vec<String>,
 }
 
 /// Load a secret with file-first precedence (#13): `<VAR>_FILE` (the CSI /
@@ -89,7 +109,7 @@ impl Config {
                  openssl rand -hex 32"
             );
         };
-        Ok(Self {
+        let cfg = Self {
             listen: std::env::var("HRC_LISTEN").unwrap_or_else(|_| "127.0.0.1:8420".into()),
             admin_listen: std::env::var("HRC_ADMIN_LISTEN")
                 .ok()
@@ -118,7 +138,35 @@ impl Config {
             disable_thread_ops: std::env::var("HRC_DISABLE_THREAD_OPS")
                 .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
                 .unwrap_or(false),
-        })
+            lm_url: std::env::var("HRC_LM_URL")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty()),
+            lm_token: load_secret("HRC_LM_TOKEN"),
+            discord_provision: std::env::var("HRC_DISCORD_PROVISION")
+                .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+            provision_idle_secs: std::env::var("HRC_PROVISION_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1800),
+            provision_ttl_secs: std::env::var("HRC_PROVISION_TTL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            allowed_users: std::env::var("HRC_ALLOWED_USERS")
+                .map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        if cfg.discord_provision && cfg.lm_url.is_none() {
+            bail!("HRC_DISCORD_PROVISION requires HRC_LM_URL (the lifecycle-manager base URL)");
+        }
+        Ok(cfg)
     }
 }
 

@@ -10,7 +10,7 @@
 //!   policy waives it. Bot authors drop unless `allowOtherBots`.
 //! - The platform credential (bot token) lives HERE and never crosses the wire.
 
-use crate::deliver::{deliver_or_buffer, resolve_gateway, Delivery};
+use crate::deliver::{deliver_or_buffer, resolve_gateway, resolve_gateway_strict, Delivery};
 use crate::state::AppState;
 use crate::store::Store;
 use serde_json::{json, Value};
@@ -18,16 +18,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 use twilight_gateway::{EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
-use twilight_model::channel::message::MessageType;
+use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::channel::message::{MessageFlags, MessageType};
 use twilight_model::channel::{Channel, ChannelType, Message};
 use twilight_model::gateway::event::Event;
-use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker};
+use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
+use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker};
 use twilight_model::id::Id;
 
 pub struct Discord {
     pub http: twilight_http::Client,
     pub bot_user_id: Id<UserMarker>,
     pub bot_user_name: String,
+    /// The application id, for slash-command registration and responses.
+    pub application_id: Id<ApplicationMarker>,
     /// Thread-awareness cache (#31): channel id → `Some(parent)` when the
     /// channel is a thread, `None` when known non-thread. Fed by gateway
     /// thread events (GUILDS intent) with a lazy HTTP lookup fallback for
@@ -41,13 +45,49 @@ impl Discord {
     pub async fn connect(token: String) -> anyhow::Result<Arc<Self>> {
         let http = twilight_http::Client::new(token);
         let me = http.current_user().await?.model().await?;
+        let app = http.current_user_application().await?.model().await?;
         info!(bot = %me.name, id = %me.id, "discord: authenticated");
         Ok(Arc::new(Self {
             http,
             bot_user_id: me.id,
             bot_user_name: me.name,
+            application_id: app.id,
             thread_parents: tokio::sync::Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Register the self-provisioning slash commands (global; Discord may
+    /// take a few minutes to fan them out). Idempotent — set_global_commands
+    /// replaces the full set.
+    pub async fn register_commands(&self) -> anyhow::Result<()> {
+        use twilight_model::application::command::CommandType;
+        use twilight_util::builder::command::CommandBuilder;
+        let commands = [
+            CommandBuilder::new(
+                "provision",
+                "Create your personal agent and bind this chat to it",
+                CommandType::ChatInput,
+            )
+            .build(),
+            CommandBuilder::new(
+                "bind",
+                "Bind this channel to your existing agent",
+                CommandType::ChatInput,
+            )
+            .build(),
+            CommandBuilder::new(
+                "unbind",
+                "Unbind this channel from your agent",
+                CommandType::ChatInput,
+            )
+            .build(),
+        ];
+        self.http
+            .interaction(self.application_id)
+            .set_global_commands(&commands)
+            .await?;
+        info!("discord: provisioning slash commands registered");
+        Ok(())
     }
 
     /// Run the gateway shard loop; reconnection is handled by twilight.
@@ -58,10 +98,18 @@ impl Discord {
             | Intents::MESSAGE_CONTENT;
         let mut shard = Shard::new(ShardId::ONE, token, intents);
         info!("discord: gateway shard starting");
+        if state.cfg.discord_provision {
+            if let Err(err) = self.register_commands().await {
+                warn!(%err, "discord: slash-command registration failed (will not retry)");
+            }
+        }
         while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
             match item {
                 Ok(Event::MessageCreate(msg)) => {
                     self.handle_message(&state, &msg.0).await;
+                }
+                Ok(Event::InteractionCreate(ic)) => {
+                    self.handle_interaction(&state, ic.0).await;
                 }
                 Ok(Event::Ready(_)) => {
                     state
@@ -133,9 +181,149 @@ impl Discord {
         parent
     }
 
+    /// Handle a slash command (`/provision`, `/bind`, `/unbind`). Replies are
+    /// always ephemeral — provisioning chatter never lands in the channel.
+    async fn handle_interaction(&self, state: &AppState, interaction: Interaction) {
+        if interaction.kind != InteractionType::ApplicationCommand {
+            return;
+        }
+        let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+            return;
+        };
+        let Some(user_id) = interaction.author_id() else {
+            return;
+        };
+        let user_id = user_id.to_string();
+        let user_name = interaction
+            .author()
+            .map(|u| u.global_name.clone().unwrap_or_else(|| u.name.clone()))
+            .unwrap_or_default();
+        let Some(chat_id) = interaction.channel.as_ref().map(|c| c.id.to_string()) else {
+            return;
+        };
+        let command = data.name.clone();
+
+        if !state.cfg.discord_provision {
+            self.ephemeral(
+                &interaction,
+                "Self-provisioning is disabled on this connector.",
+            )
+            .await;
+            return;
+        }
+        if !crate::provision::user_allowed(state, &user_id) {
+            state
+                .metrics
+                .note_provision(crate::metrics::ProvisionOutcomeMetric::Denied);
+            info!(
+                user_id,
+                command, "discord: provisioning command from non-allowlisted user"
+            );
+            self.ephemeral(&interaction, "You are not authorized to use this bot.")
+                .await;
+            return;
+        }
+
+        // Ack within Discord's 3s window; the LM round-trip happens after.
+        if !self.defer(&interaction).await {
+            return;
+        }
+        let text = match command.as_str() {
+            "provision" => {
+                match crate::provision::provision_session(state, &user_id, &user_name, &chat_id)
+                    .await
+                {
+                    crate::provision::ProvisionOutcome::Created(id) => format!(
+                        "Fresh agent `{id}` is spinning up and this chat is bound to it. \
+                         The first reply can take half a minute while the pod boots."
+                    ),
+                    crate::provision::ProvisionOutcome::Rebound(id) => {
+                        format!("You already have agent `{id}` — this chat is now bound to it.")
+                    }
+                    crate::provision::ProvisionOutcome::Failed => {
+                        "Provisioning failed — try again in a minute or contact the operator."
+                            .to_string()
+                    }
+                }
+            }
+            "bind" => match crate::provision::bind_chat(state, &user_id, &chat_id).await {
+                Ok(id) => format!("This channel is now bound to your agent `{id}`."),
+                Err(reason) => reason,
+            },
+            "unbind" => match crate::provision::unbind_chat(state, &user_id, &chat_id).await {
+                Ok(()) => "This channel is no longer bound to your agent.".to_string(),
+                Err(reason) => reason,
+            },
+            _ => return,
+        };
+        self.followup(&interaction, &text).await;
+    }
+
+    /// Immediate ephemeral reply (pre-defer). Best-effort.
+    async fn ephemeral(&self, interaction: &Interaction, text: &str) {
+        let data = twilight_util::builder::InteractionResponseDataBuilder::new()
+            .content(text.to_string())
+            .flags(MessageFlags::EPHEMERAL)
+            .build();
+        let resp = InteractionResponse {
+            kind: InteractionResponseType::ChannelMessageWithSource,
+            data: Some(data),
+        };
+        if let Err(err) = self
+            .http
+            .interaction(self.application_id)
+            .create_response(interaction.id, &interaction.token, &resp)
+            .await
+        {
+            warn!(%err, "discord: interaction response failed");
+        }
+    }
+
+    /// Deferred ephemeral ack — buys time past Discord's 3s response window.
+    async fn defer(&self, interaction: &Interaction) -> bool {
+        let data = twilight_util::builder::InteractionResponseDataBuilder::new()
+            .flags(MessageFlags::EPHEMERAL)
+            .build();
+        let resp = InteractionResponse {
+            kind: InteractionResponseType::DeferredChannelMessageWithSource,
+            data: Some(data),
+        };
+        match self
+            .http
+            .interaction(self.application_id)
+            .create_response(interaction.id, &interaction.token, &resp)
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                warn!(%err, "discord: interaction defer failed");
+                false
+            }
+        }
+    }
+
+    /// Fill in the deferred reply.
+    async fn followup(&self, interaction: &Interaction, text: &str) {
+        if let Err(err) = self
+            .http
+            .interaction(self.application_id)
+            .update_response(&interaction.token)
+            .content(Some(text))
+            .await
+        {
+            warn!(%err, "discord: interaction followup failed");
+        }
+    }
+
     async fn handle_message(&self, state: &AppState, msg: &Message) {
         // The bot's own sends echo back as MessageCreate — never re-ingest.
         if msg.author.id == self.bot_user_id {
+            return;
+        }
+        // Operator allowlist: non-allowlisted authors are invisible — their
+        // messages never reach any agent, bound or not.
+        if !crate::provision::user_allowed(state, &msg.author.id.to_string()) {
+            debug!(chat_id = %msg.channel_id, "discord: author not allowlisted; dropped");
             return;
         }
         let chat_id = msg.channel_id.to_string();
@@ -149,9 +337,21 @@ impl Discord {
             self.thread_parent(msg.channel_id).await
         };
         let parent_str = thread_parent.map(|p| p.to_string());
-        let Some(gateway_id) =
+        // With self-provisioning on, routing is STRICT: explicit bindings
+        // only. The default/single-gateway fallback is exactly how one
+        // user's DM would land on another user's agent.
+        let resolved = if state.cfg.discord_provision {
+            resolve_gateway_strict(state, "discord", &chat_id, parent_str.as_deref()).await
+        } else {
             resolve_gateway(state, "discord", &chat_id, parent_str.as_deref()).await
-        else {
+        };
+        let Some(gateway_id) = resolved else {
+            if is_dm && state.cfg.discord_provision {
+                debug!(
+                    chat_id,
+                    "discord: unbound DM ignored (strict mode; /provision creates an agent)"
+                );
+            }
             return;
         };
 
@@ -613,6 +813,7 @@ mod tests {
             http: twilight_http::Client::new("test-token".to_string()),
             bot_user_id: Id::new(BOT_ID),
             bot_user_name: "hermes-bot".to_string(),
+            application_id: Id::new(BOT_ID),
             thread_parents: tokio::sync::Mutex::new(HashMap::new()),
         }
     }

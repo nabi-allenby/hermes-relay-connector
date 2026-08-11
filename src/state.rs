@@ -97,6 +97,14 @@ impl AppState {
         }
     }
 
+    /// Same state with a different Config — shares the store, metrics and
+    /// session registry. For tests that flip flags after server start.
+    pub fn with_config(&self, cfg: Config) -> Self {
+        let mut state = self.clone();
+        state.cfg = Arc::new(cfg);
+        state
+    }
+
     pub fn register_session(
         &self,
         gateway_id: &str,
