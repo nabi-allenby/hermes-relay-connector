@@ -98,6 +98,12 @@ impl Discord {
                 CommandType::ChatInput,
             )
             .build(),
+            CommandBuilder::new(
+                "dashboard",
+                "Wake your session and get its dashboard link",
+                CommandType::ChatInput,
+            )
+            .build(),
         ];
         self.http
             .interaction(self.application_id)
@@ -304,6 +310,23 @@ impl Discord {
                 }
                 crate::provision::RestartOutcome::Failed => {
                     "Restart failed — try again in a minute or contact the operator.".to_string()
+                }
+            },
+            "dashboard" => match crate::provision::dashboard_session(state, &user_id).await {
+                crate::provision::DashboardOutcome::Ready { url } => format!(
+                    "Your dashboard is waking up: <{url}>\n\
+                     If the page shows an error, give it a few seconds and reload."
+                ),
+                crate::provision::DashboardOutcome::NotConfigured => {
+                    "Desktop access isn't configured on this deployment \
+                     (HRC_DASHBOARD_URL_TEMPLATE is unset)."
+                        .to_string()
+                }
+                crate::provision::DashboardOutcome::NotFound => {
+                    "No session found. Use /provision first.".to_string()
+                }
+                crate::provision::DashboardOutcome::Failed => {
+                    "Couldn't reach the session's dashboard. Try again in a minute.".to_string()
                 }
             },
             _ => return,

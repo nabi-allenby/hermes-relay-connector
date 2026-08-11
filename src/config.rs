@@ -69,6 +69,11 @@ pub struct Config {
     /// to the bot at all (messages from anyone else are dropped at ingress)
     /// and to use the provisioning commands. Empty ⇒ no author gate.
     pub allowed_users: Vec<String>,
+    /// `HRC_DASHBOARD_URL_TEMPLATE`: per-session dashboard URL template for
+    /// the `/dashboard` slash command, with the literal `{session}`
+    /// placeholder (e.g. `https://{session}.agents.example.com`). Unset ⇒
+    /// the command reports desktop access as not configured.
+    pub dashboard_url_template: Option<String>,
 }
 
 /// Load a secret with file-first precedence (#13): `<VAR>_FILE` (the CSI /
@@ -162,6 +167,10 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            dashboard_url_template: std::env::var("HRC_DASHBOARD_URL_TEMPLATE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
         if cfg.discord_provision && cfg.lm_url.is_none() {
             bail!("HRC_DISCORD_PROVISION requires HRC_LM_URL (the lifecycle-manager base URL)");
@@ -216,5 +225,39 @@ mod tests {
         );
         std::env::remove_var("HRC_CFGTEST_TOKEN");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `HRC_DASHBOARD_URL_TEMPLATE` (issue #2, hermes-private-cluster): the
+    /// value is trimmed, and an empty/whitespace-only value reads as unset.
+    /// Mutates the process env, so all cases run serially inside one test.
+    #[test]
+    fn dashboard_url_template_trims_and_treats_empty_as_unset() {
+        std::env::set_var("HRC_ADMIN_TOKEN", "cfgtest-admin");
+
+        std::env::remove_var("HRC_DASHBOARD_URL_TEMPLATE");
+        assert_eq!(Config::from_env().unwrap().dashboard_url_template, None);
+
+        std::env::set_var(
+            "HRC_DASHBOARD_URL_TEMPLATE",
+            "https://{session}.agents.example.com  \n",
+        );
+        assert_eq!(
+            Config::from_env()
+                .unwrap()
+                .dashboard_url_template
+                .as_deref(),
+            Some("https://{session}.agents.example.com"),
+            "whitespace is trimmed"
+        );
+
+        std::env::set_var("HRC_DASHBOARD_URL_TEMPLATE", "   ");
+        assert_eq!(
+            Config::from_env().unwrap().dashboard_url_template,
+            None,
+            "whitespace-only reads as unset"
+        );
+
+        std::env::remove_var("HRC_DASHBOARD_URL_TEMPLATE");
+        std::env::remove_var("HRC_ADMIN_TOKEN");
     }
 }
