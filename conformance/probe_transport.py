@@ -122,6 +122,51 @@ async def main() -> int:
     )
     check("unadvertised op → structured failure", r.get("success") is False and bool(r.get("error")))
 
+    # ── thread lifecycle ops (§4 Phase 4, issue #31) ─────────────────────
+    check("descriptor advertises thread_create", d.supports_op("thread_create"))
+    check("descriptor advertises thread_rename", d.supports_op("thread_rename"))
+    r = await t.send_outbound(
+        {"op": "thread_create", "chat_id": "chat-A", "thread_name": "conformance thread"}
+    )
+    check("thread_create → success + thread_id", r.get("success") is True and bool(r.get("thread_id")))
+    tid = r.get("thread_id", "")
+    r = await t.send_outbound(
+        {
+            "op": "thread_rename",
+            "chat_id": "chat-A",
+            "message_id": tid,
+            "thread_name": "conformance thread II",
+            "only_if_connector_created": True,
+        }
+    )
+    check("thread_rename (connector-created guard) → success", r.get("success") is True)
+    r = await t.send_outbound(
+        {
+            "op": "thread_rename",
+            "chat_id": "chat-A",
+            "message_id": tid,
+            "thread_name": "clobbered",
+            "only_if_current_name": "stale name",
+        }
+    )
+    check(
+        "thread_rename guard mismatch → structured decline",
+        r.get("success") is False and "declined" in str(r.get("error", "")),
+    )
+    r = await t.send_outbound(
+        {
+            "op": "thread_rename",
+            "chat_id": "chat-A",
+            "message_id": "never-created-thread",
+            "thread_name": "hijack",
+            "only_if_connector_created": True,
+        }
+    )
+    check(
+        "thread_rename of foreign thread → structured decline",
+        r.get("success") is False and bool(r.get("error")),
+    )
+
     # ── going_idle → going_idle_ack (§3.2 flip primitive) ────────────────
     acked = await t.go_idle(timeout_s=5)
     check("going_idle acked", acked is True)

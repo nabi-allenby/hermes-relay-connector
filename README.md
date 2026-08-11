@@ -84,6 +84,7 @@ The gateway now dials out to the connector, handshakes, and your Discord bot tal
 | `HRC_TENANT` | `default` | Tenant label for enrollments (single-tenant mode). |
 | `HRC_WAKE_COOLDOWN_SECS` | `60` | Min seconds between wake pokes per instance. |
 | `HRC_BUFFER_MAX_AGE_SECS` | `1209600` (14 days) | Retention cap for undelivered buffered events; older entries are purged hourly (bounds disk growth and at-rest message exposure for gateways that never return). `0` disables. |
+| `HRC_DISABLE_THREAD_OPS` | `false` | When `true`, the `thread_create`/`thread_rename` ops are neither advertised nor executed (structured decline) — for servers that don't want agent-created threads. |
 
 Discord bot setup (Developer Portal): enable **Server Members** + **Message Content** intents; invite with the `bot` + `applications.commands` scopes and View Channels / Send Messages (+Threads) / Read History / Embed Links / Attach Files / Add Reactions permissions.
 

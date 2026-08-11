@@ -50,7 +50,10 @@ in R1 · ⏳ deferred to the noted milestone · ⚠ deliberate R1 deviation.
 | `outbound {requestId, action}` → `outbound_result {requestId, result}`; per-frame `platform`/`botId` egress tags accepted | ws_transport `_request_response` | ✅ probe: send/edit/typing round-trip through the real blocking futures |
 | Result shapes: send/follow_up `{success, message_id?}`, edit/typing `{success}`, get_chat_info `{chat_info:{name,type}}` | contract §4 table + `get_chat_info` unwrap | ✅ |
 | Unsupported op → structured `{success:false, error}` (never a dropped request) | §4 posture | ✅ |
-| send_media / prompt / react / thread_create / thread_rename / media re-host | contract §4 | ⏳ post-gate (correctly not advertised) |
+| `thread_create {chat_id, thread_name, message_id?}` → `{success, thread_id}` (public thread; message-anchored when `message_id` set), `thread_rename {message_id: THREAD id, thread_name}` → `{success}` — both advertised via `supported_ops` + `supports_threads` (#31) | contract §4 table + Phase 4 prose | ✅ (R5) probe + `tests/thread_ops.rs`; disable knob `HRC_DISABLE_THREAD_OPS` |
+| Rename no-clobber guards enforced CONNECTOR-side: `only_if_current_name` (read-compare live name) and `only_if_connector_created` (compare against the connector's own created-thread memory, `connector_threads` table — the pinned gateway sends this flavor because it cannot reproduce the initial name byte-for-byte); guard miss ⇒ structured `{success:false}` | pinned `adapter.py:2151-2178` + contract Phase 4 | ✅ (R5) both flavors probed |
+| Thread-aware inbound: `source.thread_id`/`parent_chat_id`/`chat_type:"thread"` on messages in threads (gateway-event cache + lazy channel lookup); chat routes and free scopes bound to the PARENT channel cover its threads; `metadata.thread_id` on send/edit/typing targets the thread | contract §3 Discord binding | ✅ (R5) unit-tested (fixture + route fallback); live Discord pass pending next G-AC-style run |
+| send_media / prompt / react / media re-host | contract §4 | ⏳ post-gate (correctly not advertised) |
 
 ## Scale-to-zero primitives (contract §3.2–§3.4)
 
@@ -155,3 +158,25 @@ into the connector; SQLite on a named volume.
   SIGTERM (clean §3.2 suspend); next DM buffered durably (seq 1) → single
   §3.3 wake poke (200 OK) to a host stub running `docker start` → agent
   redialed and drained in order. **Message-to-revived-agent: ≈3.6s.** ✅
+
+## R5 verification runs (2026-08-11) — thread lifecycle (#31)
+
+- `cargo test`: 61/61 — incl. the new `tests/thread_ops.rs` echo-platform
+  flows (create → both rename-guard flavors → foreign-thread decline →
+  `HRC_DISABLE_THREAD_OPS` gating descriptor AND execution) and discord unit
+  tests (thread-source normalization, `metadata.thread_id` send targeting
+  with no silent fallback on malformed ids, thread-name collapse/clamp, the
+  full `rename_guard` matrix).
+- `conformance/run.sh` vs pinned NousResearch/hermes-agent@244d296: **31/31**
+  — the real transport discovers `thread_create`/`thread_rename` via
+  `supported_ops`, creates a thread (`thread_id` in the result), renames under
+  `only_if_connector_created` (the flavor the pinned adapter actually sends),
+  and receives structured declines on a stale `only_if_current_name` and on a
+  foreign thread.
+- Discord-side notes for the next live pass: inbound thread detection uses
+  ThreadCreate/Update/Delete/ListSync gateway events plus a lazy
+  channel-lookup fallback (cached; fetch failures uncached so they recover);
+  chat routes and free scopes bound to the parent channel now cover its
+  threads; renames read the live thread name before PATCHing so both guards
+  compare against Discord truth, and the connector's created-name memory
+  (`connector_threads`) refreshes on every rename it performs.

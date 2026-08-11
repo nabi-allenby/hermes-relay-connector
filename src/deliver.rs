@@ -94,15 +94,23 @@ pub fn maybe_wake(state: &AppState, record: &GatewayRecord) {
     });
 }
 
-/// Resolve which gateway a platform chat belongs to: explicit route binding →
+/// Resolve which gateway a platform chat belongs to: explicit route binding
+/// (the chat itself, then its parent channel for thread messages, #31) →
 /// configured default → the single registered gateway → fail-closed None.
-pub async fn resolve_gateway(state: &AppState, platform: &str, chat_id: &str) -> Option<String> {
-    match state.store.get_chat_route(platform, chat_id).await {
-        Ok(Some(gw)) => return Some(gw),
-        Ok(None) => {}
-        Err(err) => {
-            warn!(%err, "chat route lookup failed");
-            return None;
+pub async fn resolve_gateway(
+    state: &AppState,
+    platform: &str,
+    chat_id: &str,
+    parent_chat_id: Option<&str>,
+) -> Option<String> {
+    for key in std::iter::once(chat_id).chain(parent_chat_id) {
+        match state.store.get_chat_route(platform, key).await {
+            Ok(Some(gw)) => return Some(gw),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(%err, "chat route lookup failed");
+                return None;
+            }
         }
     }
     if let Some(default) = state.cfg.default_gateway.clone() {

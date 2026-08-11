@@ -12,12 +12,14 @@
 
 use crate::deliver::{deliver_or_buffer, resolve_gateway, Delivery};
 use crate::state::AppState;
+use crate::store::Store;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 use twilight_gateway::{EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 use twilight_model::channel::message::MessageType;
-use twilight_model::channel::{ChannelType, Message};
+use twilight_model::channel::{Channel, ChannelType, Message};
 use twilight_model::gateway::event::Event;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker};
 use twilight_model::id::Id;
@@ -26,6 +28,11 @@ pub struct Discord {
     pub http: twilight_http::Client,
     pub bot_user_id: Id<UserMarker>,
     pub bot_user_name: String,
+    /// Thread-awareness cache (#31): channel id → `Some(parent)` when the
+    /// channel is a thread, `None` when known non-thread. Fed by gateway
+    /// thread events (GUILDS intent) with a lazy HTTP lookup fallback for
+    /// threads that predate this process.
+    thread_parents: tokio::sync::Mutex<HashMap<u64, Option<u64>>>,
 }
 
 impl Discord {
@@ -39,6 +46,7 @@ impl Discord {
             http,
             bot_user_id: me.id,
             bot_user_name: me.name,
+            thread_parents: tokio::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -62,6 +70,18 @@ impl Discord {
                         .store(1, std::sync::atomic::Ordering::Relaxed);
                     info!("discord: gateway READY")
                 }
+                // Thread lifecycle events (#31) keep the thread→parent cache
+                // warm so per-message enrichment rarely needs an HTTP lookup.
+                Ok(Event::ThreadCreate(tc)) => self.note_thread(&tc.0).await,
+                Ok(Event::ThreadUpdate(tu)) => self.note_thread(&tu.0).await,
+                Ok(Event::ThreadDelete(td)) => {
+                    self.thread_parents.lock().await.remove(&td.id.get());
+                }
+                Ok(Event::ThreadListSync(ts)) => {
+                    for ch in &ts.threads {
+                        self.note_thread(ch).await;
+                    }
+                }
                 Ok(_) => {}
                 Err(err) => {
                     state
@@ -75,17 +95,68 @@ impl Discord {
         warn!("discord: gateway shard loop ended");
     }
 
+    /// Record a thread channel in the parent cache.
+    async fn note_thread(&self, ch: &Channel) {
+        if is_thread_kind(ch.kind) {
+            self.thread_parents
+                .lock()
+                .await
+                .insert(ch.id.get(), ch.parent_id.map(|p| p.get()));
+        }
+    }
+
+    /// The containing thread's parent channel, if `channel_id` is a thread.
+    /// Cache-first; unknown channels cost one HTTP lookup, cached thereafter
+    /// (fetch failures are NOT cached so a transient error can recover).
+    async fn thread_parent(&self, channel_id: Id<ChannelMarker>) -> Option<Id<ChannelMarker>> {
+        if let Some(cached) = self.thread_parents.lock().await.get(&channel_id.get()) {
+            return cached.map(Id::new);
+        }
+        let parent = match self.http.channel(channel_id).await {
+            Ok(resp) => match resp.model().await {
+                Ok(ch) if is_thread_kind(ch.kind) => ch.parent_id,
+                Ok(_) => None,
+                Err(err) => {
+                    debug!(%channel_id, %err, "discord: channel parse failed; skipping thread enrichment");
+                    return None;
+                }
+            },
+            Err(err) => {
+                debug!(%channel_id, %err, "discord: channel fetch failed; skipping thread enrichment");
+                return None;
+            }
+        };
+        self.thread_parents
+            .lock()
+            .await
+            .insert(channel_id.get(), parent.map(|p| p.get()));
+        parent
+    }
+
     async fn handle_message(&self, state: &AppState, msg: &Message) {
         // The bot's own sends echo back as MessageCreate — never re-ingest.
         if msg.author.id == self.bot_user_id {
             return;
         }
         let chat_id = msg.channel_id.to_string();
-        let Some(gateway_id) = resolve_gateway(state, "discord", &chat_id).await else {
+        let is_dm = msg.guild_id.is_none();
+        // Thread messages arrive with channel_id = the THREAD's id (#31);
+        // resolve the parent so routing and relevance can fall back to
+        // bindings on the parent channel.
+        let thread_parent = if is_dm {
+            None
+        } else {
+            self.thread_parent(msg.channel_id).await
+        };
+        let parent_str = thread_parent.map(|p| p.to_string());
+        let Some(gateway_id) =
+            resolve_gateway(state, "discord", &chat_id, parent_str.as_deref()).await
+        else {
             return;
         };
 
-        // Relevance gate (§7.1/§7.3) under the routed gateway's policy.
+        // Relevance gate (§7.1/§7.3) under the routed gateway's policy. A
+        // free scope on the parent channel covers its threads.
         let (require_address, free_scopes, allow_bots) = state
             .store
             .get_relay_policy(&gateway_id, "discord")
@@ -94,8 +165,9 @@ impl Discord {
         if msg.author.bot && !allow_bots {
             return;
         }
-        let is_dm = msg.guild_id.is_none();
-        if !is_dm && require_address && !free_scopes.contains(&chat_id) {
+        let in_free_scope = free_scopes.contains(&chat_id)
+            || parent_str.as_ref().is_some_and(|p| free_scopes.contains(p));
+        if !is_dm && require_address && !in_free_scope {
             let mentioned = msg.mentions.iter().any(|m| m.id == self.bot_user_id);
             let reply_to_bot = msg
                 .referenced_message
@@ -107,7 +179,7 @@ impl Discord {
             }
         }
 
-        let event = self.normalize(msg);
+        let event = self.normalize(msg, thread_parent);
         match deliver_or_buffer(state, &gateway_id, event).await {
             Delivery::Delivered => debug!(gateway_id, chat_id, "discord: delivered"),
             Delivery::Buffered(seq) => {
@@ -121,7 +193,10 @@ impl Discord {
     }
 
     /// Discord Message → contract §3 MessageEvent wire form.
-    pub fn normalize(&self, msg: &Message) -> Value {
+    /// `thread_parent` is `Some(parent_channel)` when the message lives in a
+    /// thread — the source then carries `thread_id`/`parent_chat_id` and
+    /// `chat_type: "thread"` per the contract's Discord binding.
+    pub fn normalize(&self, msg: &Message, thread_parent: Option<Id<ChannelMarker>>) -> Value {
         let is_dm = msg.guild_id.is_none();
         let text = strip_bot_mention(&msg.content, self.bot_user_id);
 
@@ -148,17 +223,25 @@ impl Discord {
             _ => "text",
         };
 
+        let chat_type = match (is_dm, thread_parent) {
+            (true, _) => "dm",
+            (false, Some(_)) => "thread",
+            (false, None) => "group",
+        };
         let mut source = json!({
             "platform": "discord",
             "chat_id": msg.channel_id.to_string(),
-            "chat_type": if is_dm { "dm" } else { "group" },
+            "chat_type": chat_type,
             "chat_name": Value::Null,
             "user_id": msg.author.id.to_string(),
             "user_name": msg.author.global_name.clone().unwrap_or_else(|| msg.author.name.clone()),
-            "thread_id": Value::Null,
+            "thread_id": thread_parent.map(|_| msg.channel_id.to_string()),
             "chat_topic": Value::Null,
             "message_id": msg.id.to_string(),
         });
+        if let Some(parent) = thread_parent {
+            source["parent_chat_id"] = json!(parent.to_string());
+        }
         // scope_id (guild) — REQUIRED for server isolation; never on DMs.
         if let Some(guild_id) = msg.guild_id {
             source["scope_id"] = json!(guild_id.to_string());
@@ -194,13 +277,15 @@ impl Discord {
 
     // ── outbound executor (contract §4) ──────────────────────────────────
 
-    pub async fn execute_action(&self, action: &Value) -> Value {
+    pub async fn execute_action(&self, store: &Store, action: &Value) -> Value {
         let op = action.get("op").and_then(Value::as_str).unwrap_or("");
         let result = match op {
             "send" => self.op_send(action).await,
             "edit" => self.op_edit(action).await,
             "typing" => self.op_typing(action).await,
             "get_chat_info" => self.op_chat_info(action).await,
+            "thread_create" => self.op_thread_create(store, action).await,
+            "thread_rename" => self.op_thread_rename(store, action).await,
             other => Err(format!("unsupported op: {other}")),
         };
         match result {
@@ -210,7 +295,7 @@ impl Discord {
     }
 
     async fn op_send(&self, action: &Value) -> Result<Value, String> {
-        let channel: Id<ChannelMarker> = parse_id(action, "chat_id")?;
+        let channel: Id<ChannelMarker> = send_target(action)?;
         let content = action.get("content").and_then(Value::as_str).unwrap_or("");
         // The relay adapter does NOT chunk non-streamed sends (pinned
         // `gateway/relay/adapter.py` delegates to the connector), so content
@@ -243,7 +328,7 @@ impl Discord {
     }
 
     async fn op_edit(&self, action: &Value) -> Result<Value, String> {
-        let channel: Id<ChannelMarker> = parse_id(action, "chat_id")?;
+        let channel: Id<ChannelMarker> = send_target(action)?;
         let message: Id<MessageMarker> = parse_id(action, "message_id")?;
         let content = action.get("content").and_then(Value::as_str).unwrap_or("");
         self.http
@@ -255,7 +340,7 @@ impl Discord {
     }
 
     async fn op_typing(&self, action: &Value) -> Result<Value, String> {
-        let channel: Id<ChannelMarker> = parse_id(action, "chat_id")?;
+        let channel: Id<ChannelMarker> = send_target(action)?;
         self.http
             .create_typing_trigger(channel)
             .await
@@ -288,6 +373,166 @@ impl Discord {
             },
         }))
     }
+
+    // ── thread lifecycle (contract §4 Phase 4, issue #31) ────────────────
+
+    /// `thread_create`: a public thread on the parent channel (`chat_id`),
+    /// message-anchored when `message_id` is present. The created thread is
+    /// remembered (name included) so `only_if_connector_created` renames can
+    /// be guarded from our own memory.
+    async fn op_thread_create(&self, store: &Store, action: &Value) -> Result<Value, String> {
+        let parent: Id<ChannelMarker> = parse_id(action, "chat_id")?;
+        let name = thread_name(action)?;
+        let created: Channel = if action.get("message_id").and_then(Value::as_str).is_some() {
+            let anchor: Id<MessageMarker> = parse_id(action, "message_id")?;
+            self.http
+                .create_thread_from_message(parent, anchor, &name)
+                .await
+                .map_err(|e| format!("discord thread create failed: {e}"))?
+                .model()
+                .await
+                .map_err(|e| format!("discord thread create parse failed: {e}"))?
+        } else {
+            self.http
+                .create_thread(parent, &name, ChannelType::PublicThread)
+                .await
+                .map_err(|e| format!("discord thread create failed: {e}"))?
+                .model()
+                .await
+                .map_err(|e| format!("discord thread create parse failed: {e}"))?
+        };
+        let thread_id = created.id.to_string();
+        self.note_thread(&created).await;
+        if let Err(err) = store.remember_thread("discord", &thread_id, &name).await {
+            warn!(%err, thread_id, "thread memory write failed; only_if_connector_created renames will decline");
+        }
+        Ok(json!({ "success": true, "thread_id": thread_id }))
+    }
+
+    /// `thread_rename`: PATCH the thread channel's name. Per the contract the
+    /// THREAD id rides in `message_id` (Discord ignores `chat_id`). Both
+    /// no-clobber guards are enforced connector-side against the thread's
+    /// CURRENT name — `only_if_current_name` compares the caller's expected
+    /// name, `only_if_connector_created` compares our own created-name memory.
+    /// A guard miss is a structured `success: false`, not a transport error.
+    async fn op_thread_rename(&self, store: &Store, action: &Value) -> Result<Value, String> {
+        let thread: Id<ChannelMarker> = parse_id(action, "message_id")?;
+        let name = thread_name(action)?;
+        let only_connector = action
+            .get("only_if_connector_created")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let only_current = action.get("only_if_current_name").and_then(Value::as_str);
+
+        let memory = store
+            .thread_memory_name("discord", &thread.to_string())
+            .await
+            .map_err(|e| format!("thread memory read failed: {e}"))?;
+
+        if only_connector || only_current.is_some() {
+            let current = self
+                .http
+                .channel(thread)
+                .await
+                .map_err(|e| format!("discord channel fetch failed: {e}"))?
+                .model()
+                .await
+                .map_err(|e| format!("discord channel parse failed: {e}"))?
+                .name;
+            if let Err(reason) = rename_guard(
+                only_connector,
+                only_current,
+                memory.as_deref(),
+                current.as_deref(),
+            ) {
+                return Ok(json!({ "success": false, "error": reason }));
+            }
+        }
+
+        self.http
+            .update_channel(thread)
+            .name(&name)
+            .await
+            .map_err(|e| format!("discord thread rename failed: {e}"))?;
+        // Refresh memory ONLY for threads we created — inserting rows for
+        // foreign threads would make them pass the connector-created guard.
+        if memory.is_some() {
+            if let Err(err) = store
+                .remember_thread("discord", &thread.to_string(), &name)
+                .await
+            {
+                warn!(%err, thread = %thread, "thread memory refresh failed");
+            }
+        }
+        Ok(json!({ "success": true }))
+    }
+}
+
+fn is_thread_kind(kind: ChannelType) -> bool {
+    matches!(
+        kind,
+        ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::AnnouncementThread
+    )
+}
+
+/// Outbound destination: `metadata.thread_id` (gateway targeting a thread —
+/// on Discord a thread IS a channel id) wins over `chat_id`.
+fn send_target(action: &Value) -> Result<Id<ChannelMarker>, String> {
+    if let Some(tid) = action
+        .get("metadata")
+        .and_then(|m| m.get("thread_id"))
+        .and_then(Value::as_str)
+    {
+        return tid
+            .parse::<u64>()
+            .map(Id::new)
+            .map_err(|_| format!("non-snowflake metadata.thread_id {tid:?}"));
+    }
+    parse_id(action, "chat_id")
+}
+
+/// Required `thread_name`, whitespace-collapsed and clamped to Discord's
+/// 100-char limit (mirroring the pinned gateway's own clamp).
+pub(crate) fn thread_name(action: &Value) -> Result<String, String> {
+    let raw = action
+        .get("thread_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return Err("missing thread_name".to_string());
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok(collapsed.chars().take(100).collect())
+}
+
+/// The no-clobber rename decision (pure, contract Phase 4):
+/// `only_if_connector_created` requires the thread be in our created-thread
+/// memory AND still carry the name we last set; `only_if_current_name`
+/// requires the live name to match the caller's expectation. Errors are the
+/// structured-decline reasons.
+pub(crate) fn rename_guard(
+    only_if_connector_created: bool,
+    only_if_current_name: Option<&str>,
+    memory: Option<&str>,
+    current: Option<&str>,
+) -> Result<(), String> {
+    if only_if_connector_created {
+        let Some(remembered) = memory else {
+            return Err("thread was not created by the connector; rename declined".to_string());
+        };
+        if current != Some(remembered) {
+            return Err("thread name was changed externally; rename declined".to_string());
+        }
+    }
+    if let Some(expected) = only_if_current_name {
+        if current != Some(expected) {
+            return Err(
+                "thread name does not match only_if_current_name; rename declined".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_id<T>(action: &Value, field: &str) -> Result<Id<T>, String> {
@@ -368,6 +613,7 @@ mod tests {
             http: twilight_http::Client::new("test-token".to_string()),
             bot_user_id: Id::new(BOT_ID),
             bot_user_name: "hermes-bot".to_string(),
+            thread_parents: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -406,7 +652,7 @@ mod tests {
 
     #[test]
     fn dm_normalizes_with_always_present_source_keys() {
-        let event = adapter().normalize(&message_json(json!({})));
+        let event = adapter().normalize(&message_json(json!({})), None);
         assert_eq!(event["text"], "hello there");
         assert_eq!(event["message_type"], "text");
         let source = &event["source"];
@@ -439,37 +685,49 @@ mod tests {
     #[test]
     fn guild_message_carries_scope_id_discriminator() {
         // The #1 High-severity risk: two servers must never collide.
-        let event = adapter().normalize(&message_json(json!({ "guild_id": "555666777888999000" })));
+        let event = adapter().normalize(
+            &message_json(json!({ "guild_id": "555666777888999000" })),
+            None,
+        );
         assert_eq!(event["source"]["chat_type"], "group");
         assert_eq!(event["source"]["scope_id"], "555666777888999000");
     }
 
     #[test]
     fn bot_mention_is_stripped_from_text() {
-        let event = adapter().normalize(&message_json(json!({
-            "guild_id": "1",
-            "content": format!("<@{BOT_ID}> what time is it?"),
-        })));
+        let event = adapter().normalize(
+            &message_json(json!({
+                "guild_id": "1",
+                "content": format!("<@{BOT_ID}> what time is it?"),
+            })),
+            None,
+        );
         assert_eq!(event["text"], "what time is it?");
-        let nick = adapter().normalize(&message_json(json!({
-            "content": format!("<@!{BOT_ID}> hi"),
-        })));
+        let nick = adapter().normalize(
+            &message_json(json!({
+                "content": format!("<@!{BOT_ID}> hi"),
+            })),
+            None,
+        );
         assert_eq!(nick["text"], "hi");
     }
 
     #[test]
     fn attachments_become_media_urls_and_metadata() {
-        let event = adapter().normalize(&message_json(json!({
-            "content": "",
-            "attachments": [{
-                "id": "1",
-                "filename": "photo.png",
-                "size": 4096,
-                "url": "https://cdn.discordapp.com/attachments/a/b/photo.png",
-                "proxy_url": "https://media.discordapp.net/attachments/a/b/photo.png",
-                "content_type": "image/png",
-            }],
-        })));
+        let event = adapter().normalize(
+            &message_json(json!({
+                "content": "",
+                "attachments": [{
+                    "id": "1",
+                    "filename": "photo.png",
+                    "size": 4096,
+                    "url": "https://cdn.discordapp.com/attachments/a/b/photo.png",
+                    "proxy_url": "https://media.discordapp.net/attachments/a/b/photo.png",
+                    "content_type": "image/png",
+                }],
+            })),
+            None,
+        );
         assert_eq!(
             event["media_urls"][0],
             "https://cdn.discordapp.com/attachments/a/b/photo.png"
@@ -481,7 +739,8 @@ mod tests {
 
     #[test]
     fn reply_enrichment_marks_own_messages() {
-        let event = adapter().normalize(&message_json(json!({
+        let event = adapter().normalize(
+            &message_json(json!({
             "type": 19,
             "referenced_message": {
                 "id": "42",
@@ -503,10 +762,12 @@ mod tests {
                 "mention_roles": [],
                 "attachments": [],
                 "embeds": [],
-                "pinned": false,
-                "type": 0,
-            },
-        })));
+                    "pinned": false,
+                    "type": 0,
+                },
+            })),
+            None,
+        );
         assert_eq!(event["reply_to_message_id"], "42");
         assert_eq!(event["reply_to"]["text"], "my earlier reply");
         assert_eq!(event["reply_to"]["is_own"], true);
@@ -514,7 +775,7 @@ mod tests {
 
     #[test]
     fn slash_text_maps_to_command_type() {
-        let event = adapter().normalize(&message_json(json!({ "content": "/help" })));
+        let event = adapter().normalize(&message_json(json!({ "content": "/help" })), None);
         assert_eq!(event["message_type"], "command");
     }
 
@@ -555,5 +816,81 @@ mod tests {
         let chunks = chunk_content(&prose, 2000);
         assert!(chunks.len() >= 3);
         assert!(chunks.iter().all(|c| c.chars().count() <= 2000));
+    }
+
+    // ── thread support (#31) ─────────────────────────────────────────────
+
+    #[test]
+    fn thread_message_normalizes_with_thread_source_fields() {
+        let msg = message_json(json!({ "guild_id": "555666777888999000" }));
+        let parent: Id<ChannelMarker> = Id::new(424_242);
+        let event = adapter().normalize(&msg, Some(parent));
+        let source = &event["source"];
+        assert_eq!(source["chat_type"], "thread");
+        assert_eq!(source["thread_id"], msg.channel_id.to_string());
+        assert_eq!(source["chat_id"], msg.channel_id.to_string());
+        assert_eq!(source["parent_chat_id"], "424242");
+        assert_eq!(source["scope_id"], "555666777888999000");
+
+        // Non-thread guild message keeps the old shape.
+        let plain = adapter().normalize(&msg, None);
+        assert_eq!(plain["source"]["chat_type"], "group");
+        assert_eq!(plain["source"]["thread_id"], Value::Null);
+        assert!(plain["source"].get("parent_chat_id").is_none());
+    }
+
+    #[test]
+    fn send_target_prefers_metadata_thread_id() {
+        let threaded = json!({
+            "op": "send", "chat_id": "111", "metadata": { "thread_id": "222" },
+        });
+        assert_eq!(
+            send_target(&threaded).unwrap(),
+            Id::<ChannelMarker>::new(222)
+        );
+
+        let plain = json!({ "op": "send", "chat_id": "111" });
+        assert_eq!(send_target(&plain).unwrap(), Id::<ChannelMarker>::new(111));
+
+        // A malformed thread target is an error, never a silent fallback to
+        // the parent channel (that would post the reply in the wrong place).
+        let bad = json!({ "op": "send", "chat_id": "111", "metadata": { "thread_id": "nope" } });
+        assert!(send_target(&bad).is_err());
+    }
+
+    #[test]
+    fn thread_name_is_required_collapsed_and_clamped() {
+        assert!(thread_name(&json!({ "op": "thread_create" })).is_err());
+        assert!(thread_name(&json!({ "thread_name": "   " })).is_err());
+        assert_eq!(
+            thread_name(&json!({ "thread_name": "  space \n  talk  " })).unwrap(),
+            "space talk"
+        );
+        let long = "x".repeat(150);
+        assert_eq!(
+            thread_name(&json!({ "thread_name": long }))
+                .unwrap()
+                .chars()
+                .count(),
+            100
+        );
+    }
+
+    #[test]
+    fn rename_guard_matrix() {
+        // Unguarded rename always passes.
+        assert!(rename_guard(false, None, None, None).is_ok());
+        // connector-created: no memory ⇒ decline.
+        assert!(rename_guard(true, None, None, Some("current")).is_err());
+        // connector-created: memory matches current ⇒ pass.
+        assert!(rename_guard(true, None, Some("name"), Some("name")).is_ok());
+        // connector-created: renamed externally ⇒ decline.
+        assert!(rename_guard(true, None, Some("name"), Some("changed")).is_err());
+        // current-name guard: match ⇒ pass, mismatch ⇒ decline.
+        assert!(rename_guard(false, Some("name"), None, Some("name")).is_ok());
+        assert!(rename_guard(false, Some("name"), None, Some("other")).is_err());
+        // Both guards together must BOTH hold.
+        assert!(rename_guard(true, Some("name"), Some("name"), Some("name")).is_ok());
+        assert!(rename_guard(true, Some("other"), Some("name"), Some("name")).is_err());
     }
 }

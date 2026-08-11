@@ -24,7 +24,7 @@ In one paragraph: a Hermes gateway configured with `GATEWAY_RELAY_URL` dials **o
 > 4. Two gateways front the same bot concurrently with correct per-chat routing and no cross-talk.
 > 5. Revocation works: deprovisioning an instance closes it with 4401; the gateway's terminal-revocation behavior engages (no reconnect storm).
 >
-> Everything else — media re-hosting, native buttons/clarify prompts, thread lifecycle, reactions, Telegram, multi-tenant hardening — is post-gate roadmap, legitimately deferred through `supported_ops` negotiation.
+> Everything else — media re-hosting, native buttons/clarify prompts, reactions, Telegram, multi-tenant hardening — is post-gate roadmap, legitimately deferred through `supported_ops` negotiation. (Thread lifecycle graduated from this list in #31: `thread_create`/`thread_rename` are implemented, advertised, and conformance-covered as of v0.3.0.)
 
 ## 3. Verified client baseline (empirical, 2026-08-09 — ground truth over doc-reading)
 

@@ -50,6 +50,7 @@ impl TestServer {
             discord_token: None,
             default_gateway: None,
             buffer_max_age_secs: 0,
+            disable_thread_ops: false,
         };
         tweak(&mut cfg);
         let (state, router) = hermes_relay_connector::build(cfg).await.expect("build app");
