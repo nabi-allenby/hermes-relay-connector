@@ -5,11 +5,12 @@
 
 mod common;
 
-use axum::extract::State;
-use axum::routing::post;
+use axum::extract::{Path, State};
+use axum::routing::{delete, post};
 use hermes_relay_connector::deliver::{resolve_gateway, resolve_gateway_strict};
 use hermes_relay_connector::provision::{
-    bind_chat, provision_session, session_id_for, unbind_chat, user_allowed, ProvisionOutcome,
+    bind_chat, deprovision_session, provision_session, restart_session, session_id_for,
+    unbind_chat, user_allowed, DeprovisionOutcome, ProvisionOutcome, RestartOutcome,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,16 @@ use std::sync::{Arc, Mutex};
 /// Mock lifecycle-manager: records every create body + bearer, answers with a
 /// scripted status. On 201 it does what the real LM does transactionally —
 /// provisions the gateway on the connector (via /relay/provision) and binds
-/// the route (via the admin routes API).
+/// the route (via the admin routes API). DELETE mirrors the real LM's
+/// Decommission: on 200 it also deprovisions the connector-side instance
+/// (cascading its chat bindings), matching `DELETE /admin/v1/instances/{id}`.
 struct MockLm {
     requests: Mutex<Vec<(Value, Option<String>)>>,
     status: Mutex<u16>,
+    delete_status: Mutex<u16>,
+    deleted: Mutex<Vec<String>>,
+    restart_status: Mutex<u16>,
+    restarted: Mutex<Vec<String>>,
     connector_base: String,
     http: reqwest::Client,
 }
@@ -67,15 +74,60 @@ async fn create_session(
     )
 }
 
+async fn delete_session(
+    State(lm): State<Arc<MockLm>>,
+    Path(id): Path<String>,
+) -> (axum::http::StatusCode, String) {
+    // Idempotent like the real LM: a second delete of an already-deleted
+    // claim is a clean 404, regardless of the scripted status.
+    if lm.deleted.lock().unwrap().contains(&id) {
+        return (axum::http::StatusCode::NOT_FOUND, "{}".into());
+    }
+    let status = *lm.delete_status.lock().unwrap();
+    if status == 200 {
+        lm.deleted.lock().unwrap().push(id.clone());
+        lm.http
+            .delete(format!("{}/admin/v1/instances/{id}", lm.connector_base))
+            .bearer_auth(common::ADMIN_TOKEN)
+            .send()
+            .await
+            .expect("mock deprovision");
+    }
+    (
+        axum::http::StatusCode::from_u16(status).unwrap(),
+        "{}".into(),
+    )
+}
+
+async fn restart_session_handler(
+    State(lm): State<Arc<MockLm>>,
+    Path(id): Path<String>,
+) -> (axum::http::StatusCode, String) {
+    let status = *lm.restart_status.lock().unwrap();
+    if status == 200 {
+        lm.restarted.lock().unwrap().push(id);
+    }
+    (
+        axum::http::StatusCode::from_u16(status).unwrap(),
+        "{}".into(),
+    )
+}
+
 async fn start_mock_lm(connector_base: String) -> (Arc<MockLm>, String) {
     let lm = Arc::new(MockLm {
         requests: Mutex::new(Vec::new()),
         status: Mutex::new(201),
+        delete_status: Mutex::new(200),
+        deleted: Mutex::new(Vec::new()),
+        restart_status: Mutex::new(200),
+        restarted: Mutex::new(Vec::new()),
         connector_base,
         http: reqwest::Client::new(),
     });
     let router = axum::Router::new()
         .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions/{id}", delete(delete_session))
+        .route("/v1/sessions/{id}/restart", post(restart_session_handler))
         .with_state(lm.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -213,5 +265,179 @@ async fn bind_and_unbind_lifecycle() {
     assert_eq!(
         resolve_gateway_strict(&state, "discord", "chan-1", None).await,
         None
+    );
+}
+
+/// /deprovision on a nonexistent session reports NotFound and touches nothing.
+#[tokio::test]
+async fn deprovision_without_a_session_is_not_found() {
+    let server = common::TestServer::start().await;
+    let (_lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+    *_lm.delete_status.lock().unwrap() = 404;
+
+    assert_eq!(
+        deprovision_session(&state, "777").await,
+        DeprovisionOutcome::NotFound
+    );
+}
+
+/// Full lifecycle: provision, bind a second chat, deprovision — the LM's
+/// cascade (mirrored by the mock) deprovisions the connector instance too,
+/// so every route this user bound resolves to nothing afterward.
+#[tokio::test]
+async fn deprovision_destroys_session_and_all_its_bindings() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+
+    assert!(matches!(
+        provision_session(&state, "777", "Friend", "dm-chat-5").await,
+        ProvisionOutcome::Created(_)
+    ));
+    assert_eq!(
+        bind_chat(&state, "777", "chan-5").await,
+        Ok("s-dc-777".to_string())
+    );
+
+    assert_eq!(
+        deprovision_session(&state, "777").await,
+        DeprovisionOutcome::Deleted
+    );
+    assert_eq!(lm.deleted.lock().unwrap().as_slice(), ["s-dc-777"]);
+
+    // Both bindings — the DM that created it and the channel bound after —
+    // are gone; nothing resolves to the deleted agent anymore.
+    assert_eq!(
+        resolve_gateway_strict(&state, "discord", "dm-chat-5", None).await,
+        None
+    );
+    assert_eq!(
+        resolve_gateway_strict(&state, "discord", "chan-5", None).await,
+        None
+    );
+
+    // Deleting again is a clean NotFound, not an error.
+    assert_eq!(
+        deprovision_session(&state, "777").await,
+        DeprovisionOutcome::NotFound
+    );
+}
+
+/// LM failure ⇒ Failed, and nothing local is torn down (fail-closed: safe
+/// to retry, the LM's own claim/PVC state is untouched too).
+#[tokio::test]
+async fn deprovision_failure_leaves_bindings_intact() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+
+    assert!(matches!(
+        provision_session(&state, "777", "Friend", "dm-chat-6").await,
+        ProvisionOutcome::Created(_)
+    ));
+    *lm.delete_status.lock().unwrap() = 502;
+
+    assert_eq!(
+        deprovision_session(&state, "777").await,
+        DeprovisionOutcome::Failed
+    );
+    assert!(lm.deleted.lock().unwrap().is_empty());
+    // The binding survives — nothing was torn down on our side.
+    assert_eq!(
+        resolve_gateway_strict(&state, "discord", "dm-chat-6", None).await,
+        Some("s-dc-777".to_string())
+    );
+}
+
+/// /restart on a nonexistent session reports NotFound.
+#[tokio::test]
+async fn restart_without_a_session_is_not_found() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+    *lm.restart_status.lock().unwrap() = 404;
+
+    assert_eq!(
+        restart_session(&state, "777").await,
+        RestartOutcome::NotFound
+    );
+}
+
+/// Happy path: restart hits the LM's per-session restart endpoint and
+/// leaves the chat binding untouched — unlike deprovision, nothing here
+/// is destroyed, so the route to the (still-existing) agent still resolves.
+#[tokio::test]
+async fn restart_cycles_the_pod_and_keeps_bindings() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+
+    assert!(matches!(
+        provision_session(&state, "777", "Friend", "dm-chat-7").await,
+        ProvisionOutcome::Created(_)
+    ));
+
+    assert_eq!(
+        restart_session(&state, "777").await,
+        RestartOutcome::Restarted
+    );
+    assert_eq!(lm.restarted.lock().unwrap().as_slice(), ["s-dc-777"]);
+
+    // The binding is untouched — restart doesn't cascade like deprovision.
+    assert_eq!(
+        resolve_gateway_strict(&state, "discord", "dm-chat-7", None).await,
+        Some("s-dc-777".to_string())
+    );
+}
+
+/// LM failure ⇒ Failed; nothing about the session's bindings changes.
+#[tokio::test]
+async fn restart_failure_is_reported_and_nondestructive() {
+    let server = common::TestServer::start().await;
+    let (lm, lm_url) = start_mock_lm(server.base.clone()).await;
+    let state = {
+        let mut cfg = (*server.state.cfg).clone();
+        cfg.lm_url = Some(lm_url);
+        cfg.discord_provision = true;
+        server.state.with_config(cfg)
+    };
+
+    assert!(matches!(
+        provision_session(&state, "777", "Friend", "dm-chat-8").await,
+        ProvisionOutcome::Created(_)
+    ));
+    *lm.restart_status.lock().unwrap() = 500;
+
+    assert_eq!(restart_session(&state, "777").await, RestartOutcome::Failed);
+    assert!(lm.restarted.lock().unwrap().is_empty());
+    assert_eq!(
+        resolve_gateway_strict(&state, "discord", "dm-chat-8", None).await,
+        Some("s-dc-777".to_string())
     );
 }

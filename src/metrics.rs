@@ -79,6 +79,8 @@ impl WakeOutcome {
 pub enum ProvisionOutcomeMetric {
     Created,
     Rebound,
+    Deprovisioned,
+    Restarted,
     Denied,
     Failed,
 }
@@ -88,6 +90,8 @@ impl ProvisionOutcomeMetric {
         match self {
             ProvisionOutcomeMetric::Created => "created",
             ProvisionOutcomeMetric::Rebound => "rebound",
+            ProvisionOutcomeMetric::Deprovisioned => "deprovisioned",
+            ProvisionOutcomeMetric::Restarted => "restarted",
             ProvisionOutcomeMetric::Denied => "denied",
             ProvisionOutcomeMetric::Failed => "failed",
         }
