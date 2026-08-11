@@ -602,6 +602,12 @@ struct EchoInboundBody {
     user_id: Option<String>,
     #[serde(default, rename = "userName")]
     user_name: Option<String>,
+    /// When set, the injected event reads as a thread message (#31):
+    /// `source.thread_id` = this value, `chat_type` defaults to "thread".
+    #[serde(default, rename = "threadId")]
+    thread_id: Option<String>,
+    #[serde(default, rename = "parentChatId")]
+    parent_chat_id: Option<String>,
 }
 
 /// Inject an inbound message for a gateway, as if a platform user had sent it.
@@ -619,22 +625,30 @@ async fn echo_inbound(
     if let Some(resp) = admin_denied(&state, &headers) {
         return resp;
     }
-    let event = json!({
+    let default_chat_type = if body.thread_id.is_some() {
+        "thread"
+    } else {
+        "dm"
+    };
+    let mut event = json!({
         "text": body.text,
         "message_type": "text",
         "message_id": state.next_echo_message_id(),
         "source": {
             "platform": body.platform.as_deref().unwrap_or("echo"),
             "chat_id": body.chat_id,
-            "chat_type": body.chat_type.as_deref().unwrap_or("dm"),
+            "chat_type": body.chat_type.as_deref().unwrap_or(default_chat_type),
             "chat_name": Value::Null,
             "user_id": body.user_id.as_deref().unwrap_or("echo-user"),
             "user_name": body.user_name.as_deref().unwrap_or("Echo User"),
-            "thread_id": Value::Null,
+            "thread_id": body.thread_id,
             "chat_topic": Value::Null,
         },
         "media_urls": [],
     });
+    if let Some(parent) = &body.parent_chat_id {
+        event["source"]["parent_chat_id"] = json!(parent);
+    }
 
     match crate::deliver::deliver_or_buffer(&state, &body.gateway_id, event).await {
         crate::deliver::Delivery::Delivered => Json(json!({ "delivered": true })).into_response(),

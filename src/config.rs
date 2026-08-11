@@ -44,6 +44,11 @@ pub struct Config {
     /// periodically — bounding disk growth and the at-rest exposure window of
     /// message bodies for gateways that never reconnect. 0 disables the cap.
     pub buffer_max_age_secs: u64,
+    /// `HRC_DISABLE_THREAD_OPS` (#31 nice-to-have): when true, thread_create/
+    /// thread_rename are neither advertised in the descriptor nor executed
+    /// (structured decline) — for servers that don't want agent-created
+    /// threads. Unset ⇒ thread ops enabled.
+    pub disable_thread_ops: bool,
 }
 
 /// Load a secret with file-first precedence (#13): `<VAR>_FILE` (the CSI /
@@ -110,6 +115,9 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(14 * 24 * 3600),
+            disable_thread_ops: std::env::var("HRC_DISABLE_THREAD_OPS")
+                .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
+                .unwrap_or(false),
         })
     }
 }

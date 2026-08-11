@@ -145,6 +145,13 @@ impl Store {
                 allow_bots      INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (gateway_id, platform)
             );
+            CREATE TABLE IF NOT EXISTS connector_threads (
+                platform   TEXT NOT NULL,
+                thread_id  TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (platform, thread_id)
+            );
             "#,
         )
         .execute(&self.pool)
@@ -535,6 +542,45 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|r| r.get("gateway_id")))
+    }
+
+    // ── thread memory (issue #31) ────────────────────────────────────────
+    //
+    // Threads the CONNECTOR created, with the name the connector last set.
+    // This is what backs the `only_if_connector_created` rename guard: the
+    // pinned gateway asks us to no-clobber from OUR memory because it cannot
+    // reproduce the initial name byte-for-byte across normalization.
+
+    /// Record a connector-created thread (or refresh its name after a rename
+    /// we performed).
+    pub async fn remember_thread(&self, platform: &str, thread_id: &str, name: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO connector_threads (platform, thread_id, name, created_at)
+             VALUES (?, ?, ?, unixepoch())
+             ON CONFLICT (platform, thread_id) DO UPDATE SET name = excluded.name",
+        )
+        .bind(platform)
+        .bind(thread_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The name this connector last set on a thread it created; None ⇒ the
+    /// thread is not connector-created (or predates this table).
+    pub async fn thread_memory_name(
+        &self,
+        platform: &str,
+        thread_id: &str,
+    ) -> Result<Option<String>> {
+        let row =
+            sqlx::query("SELECT name FROM connector_threads WHERE platform = ? AND thread_id = ?")
+                .bind(platform)
+                .bind(thread_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.get("name")))
     }
 
     // ── relevance policy (contract §7.3) ─────────────────────────────────

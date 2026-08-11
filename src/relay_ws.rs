@@ -191,10 +191,11 @@ impl SessionCtx {
                 // gateway's handshake() (contract §1 / Phase 1.5 Shape A). A
                 // discord hello gets the real platform descriptor when the
                 // adapter is armed; anything else fronts the echo platform.
+                let thread_ops = !self.state.cfg.disable_thread_ops;
                 let descriptor = if platform == "discord" && self.state.discord.is_some() {
-                    CapabilityDescriptor::discord()
+                    CapabilityDescriptor::discord(thread_ops)
                 } else {
-                    CapabilityDescriptor::echo(&platform)
+                    CapabilityDescriptor::echo(&platform, thread_ops)
                 };
                 out.push(ConnectorFrame::Descriptor { descriptor });
                 // A NEW handshake is the §3.2 drain trigger: replay the
@@ -223,22 +224,34 @@ impl SessionCtx {
                     .clone()
                     .or_else(|| self.identities.first().map(|(p, _)| p.clone()))
                     .unwrap_or_else(|| "echo".to_string());
-                let result = match (&self.state.discord, target.as_str()) {
-                    (Some(discord), "discord") => {
-                        self.state.echo_record(json!({
-                            "kind": "outbound",
-                            "gateway_id": self.gateway_id,
-                            "platform": "discord",
-                            "action": action,
-                        }));
-                        discord.execute_action(&action).await
+                let thread_op_disabled = self.state.cfg.disable_thread_ops
+                    && matches!(op.as_str(), "thread_create" | "thread_rename");
+                let result = if thread_op_disabled {
+                    json!({
+                        "success": false,
+                        "error": "thread ops are disabled by deployment policy (HRC_DISABLE_THREAD_OPS)",
+                    })
+                } else {
+                    match (&self.state.discord, target.as_str()) {
+                        (Some(discord), "discord") => {
+                            self.state.echo_record(json!({
+                                "kind": "outbound",
+                                "gateway_id": self.gateway_id,
+                                "platform": "discord",
+                                "action": action,
+                            }));
+                            discord.execute_action(&self.state.store, &action).await
+                        }
+                        _ => {
+                            execute_echo_action(
+                                &self.state,
+                                &self.gateway_id,
+                                &action,
+                                platform.as_deref(),
+                            )
+                            .await
+                        }
                     }
-                    _ => execute_echo_action(
-                        &self.state,
-                        &self.gateway_id,
-                        &action,
-                        platform.as_deref(),
-                    ),
                 };
                 self.state
                     .metrics
@@ -425,8 +438,10 @@ async fn session(mut socket: WebSocket, state: AppState, auth: Result<String, &'
 
 /// The echo platform's outbound executor: succeed on the advertised op set,
 /// record everything for test assertion, and shape results exactly as the
-/// contract §4 table specifies.
-fn execute_echo_action(
+/// contract §4 table specifies. Thread ops (#31) mirror the Discord adapter's
+/// guard semantics against the same created-thread memory, so the conformance
+/// probe exercises the real decision logic without Discord.
+async fn execute_echo_action(
     state: &AppState,
     gateway_id: &str,
     action: &Value,
@@ -439,6 +454,7 @@ fn execute_echo_action(
         "platform": platform,
         "action": action,
     }));
+    let platform_key = platform.unwrap_or("echo");
     match op {
         "send" | "follow_up" => json!({
             "success": true,
@@ -451,6 +467,63 @@ fn execute_echo_action(
                 "success": true,
                 "chat_info": { "name": format!("echo:{chat_id}"), "type": "dm" },
             })
+        }
+        "thread_create" => match crate::discord::thread_name(action) {
+            Ok(name) => {
+                let thread_id = state.next_echo_thread_id();
+                if let Err(err) = state
+                    .store
+                    .remember_thread(platform_key, &thread_id, &name)
+                    .await
+                {
+                    return json!({ "success": false, "error": format!("store error: {err}") });
+                }
+                json!({ "success": true, "thread_id": thread_id })
+            }
+            Err(error) => json!({ "success": false, "error": error }),
+        },
+        "thread_rename" => {
+            let name = match crate::discord::thread_name(action) {
+                Ok(name) => name,
+                Err(error) => return json!({ "success": false, "error": error }),
+            };
+            let Some(thread_id) = action.get("message_id").and_then(Value::as_str) else {
+                return json!({ "success": false, "error": "missing message_id (thread id)" });
+            };
+            let only_connector = action
+                .get("only_if_connector_created")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let only_current = action.get("only_if_current_name").and_then(Value::as_str);
+            let memory = match state
+                .store
+                .thread_memory_name(platform_key, thread_id)
+                .await
+            {
+                Ok(memory) => memory,
+                Err(err) => {
+                    return json!({ "success": false, "error": format!("store error: {err}") })
+                }
+            };
+            // Echo has no external truth: the current name IS the memory.
+            if let Err(reason) = crate::discord::rename_guard(
+                only_connector,
+                only_current,
+                memory.as_deref(),
+                memory.as_deref(),
+            ) {
+                return json!({ "success": false, "error": reason });
+            }
+            if memory.is_some() {
+                if let Err(err) = state
+                    .store
+                    .remember_thread(platform_key, thread_id, &name)
+                    .await
+                {
+                    return json!({ "success": false, "error": format!("store error: {err}") });
+                }
+            }
+            json!({ "success": true })
         }
         other => json!({
             "success": false,

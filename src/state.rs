@@ -183,6 +183,15 @@ impl AppState {
         )
     }
 
+    /// Minted thread ids for the echo platform's thread_create (#31); shares
+    /// the message counter so ids stay unique across both kinds.
+    pub fn next_echo_thread_id(&self) -> String {
+        format!(
+            "echo-thread-{}",
+            self.inner.echo_msg_counter.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
     // ── wake poke (contract §3.3) ────────────────────────────────────────
 
     /// Check-and-stamp the per-instance poke cooldown. Returns true when a

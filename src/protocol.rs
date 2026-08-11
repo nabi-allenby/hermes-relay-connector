@@ -44,10 +44,21 @@ pub struct CapabilityDescriptor {
 
 impl CapabilityDescriptor {
     /// The Discord platform's descriptor (R3): 2000-char limit, edit-based
-    /// streaming, Discord markdown dialect. `supports_threads` and the media/
-    /// prompt/react ops are post-gate — correctly not advertised, so the
-    /// gateway degrades per `supported_ops` discovery.
-    pub fn discord() -> Self {
+    /// streaming, Discord markdown dialect. Thread lifecycle ops (#31) are
+    /// advertised unless the deployment disables them; the media/prompt/react
+    /// ops remain post-gate — correctly not advertised, so the gateway
+    /// degrades per `supported_ops` discovery.
+    pub fn discord(thread_ops: bool) -> Self {
+        let mut supported_ops = vec![
+            "send".to_string(),
+            "edit".to_string(),
+            "typing".to_string(),
+            "get_chat_info".to_string(),
+        ];
+        if thread_ops {
+            supported_ops.push("thread_create".to_string());
+            supported_ops.push("thread_rename".to_string());
+        }
         Self {
             contract_version: CONTRACT_VERSION,
             platform: "discord".to_string(),
@@ -55,26 +66,32 @@ impl CapabilityDescriptor {
             max_message_length: 2000,
             supports_draft_streaming: false,
             supports_edit: true,
-            supports_threads: false,
+            supports_threads: thread_ops,
             markdown_dialect: "discord".to_string(),
             len_unit: "chars".to_string(),
             emoji: "\u{1F4AC}".to_string(),
             platform_hint: "Discord".to_string(),
             pii_safe: false,
             supports_context: false,
-            supported_ops: vec![
-                "send".to_string(),
-                "edit".to_string(),
-                "typing".to_string(),
-                "get_chat_info".to_string(),
-            ],
+            supported_ops,
         }
     }
 
     /// The echo platform's descriptor: what the connector advertises in R1 before the
     /// Discord adapter exists. `platform` echoes the hello'd identity so the
     /// gateway's per-platform descriptor map stays coherent.
-    pub fn echo(platform: &str) -> Self {
+    pub fn echo(platform: &str, thread_ops: bool) -> Self {
+        let mut supported_ops = vec![
+            "send".to_string(),
+            "edit".to_string(),
+            "typing".to_string(),
+            "follow_up".to_string(),
+            "get_chat_info".to_string(),
+        ];
+        if thread_ops {
+            supported_ops.push("thread_create".to_string());
+            supported_ops.push("thread_rename".to_string());
+        }
         Self {
             contract_version: CONTRACT_VERSION,
             platform: platform.to_string(),
@@ -82,20 +99,14 @@ impl CapabilityDescriptor {
             max_message_length: 2000,
             supports_draft_streaming: false,
             supports_edit: true,
-            supports_threads: false,
+            supports_threads: thread_ops,
             markdown_dialect: "plain".to_string(),
             len_unit: "chars".to_string(),
             emoji: "\u{1F50C}".to_string(),
             platform_hint: String::new(),
             pii_safe: false,
             supports_context: false,
-            supported_ops: vec![
-                "send".to_string(),
-                "edit".to_string(),
-                "typing".to_string(),
-                "follow_up".to_string(),
-                "get_chat_info".to_string(),
-            ],
+            supported_ops,
         }
     }
 }
@@ -212,7 +223,7 @@ mod tests {
     #[test]
     fn descriptor_has_nine_required_fields() {
         let v: Value = serde_json::from_str(
-            &serde_json::to_string(&CapabilityDescriptor::echo("echo")).unwrap(),
+            &serde_json::to_string(&CapabilityDescriptor::echo("echo", true)).unwrap(),
         )
         .unwrap();
         for key in [
