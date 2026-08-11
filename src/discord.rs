@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 use twilight_gateway::{EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
+use twilight_model::application::interaction::application_command::CommandOptionValue;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::message::{MessageFlags, MessageType};
 use twilight_model::channel::{Channel, ChannelType, Message};
@@ -61,7 +62,7 @@ impl Discord {
     /// replaces the full set.
     pub async fn register_commands(&self) -> anyhow::Result<()> {
         use twilight_model::application::command::CommandType;
-        use twilight_util::builder::command::CommandBuilder;
+        use twilight_util::builder::command::{BooleanBuilder, CommandBuilder};
         let commands = [
             CommandBuilder::new(
                 "provision",
@@ -78,6 +79,22 @@ impl Discord {
             CommandBuilder::new(
                 "unbind",
                 "Unbind this channel from your agent",
+                CommandType::ChatInput,
+            )
+            .build(),
+            CommandBuilder::new(
+                "deprovision",
+                "Permanently delete your agent and everything it remembers",
+                CommandType::ChatInput,
+            )
+            .option(
+                BooleanBuilder::new("confirm", "Must be true — this cannot be undone")
+                    .required(true),
+            )
+            .build(),
+            CommandBuilder::new(
+                "restart",
+                "Restart your agent's pod — keeps its memory, just a fresh boot",
                 CommandType::ChatInput,
             )
             .build(),
@@ -202,6 +219,10 @@ impl Discord {
             return;
         };
         let command = data.name.clone();
+        let confirmed = data
+            .options
+            .iter()
+            .any(|o| o.name == "confirm" && matches!(o.value, CommandOptionValue::Boolean(true)));
 
         if !state.cfg.discord_provision {
             self.ephemeral(
@@ -253,6 +274,37 @@ impl Discord {
             "unbind" => match crate::provision::unbind_chat(state, &user_id, &chat_id).await {
                 Ok(()) => "This channel is no longer bound to your agent.".to_string(),
                 Err(reason) => reason,
+            },
+            "deprovision" if !confirmed => {
+                "Pass `confirm: true` to actually delete your agent — this destroys \
+                 everything it remembers and cannot be undone."
+                    .to_string()
+            }
+            "deprovision" => match crate::provision::deprovision_session(state, &user_id).await {
+                crate::provision::DeprovisionOutcome::Deleted => {
+                    "Your agent and everything it remembered are gone.".to_string()
+                }
+                crate::provision::DeprovisionOutcome::NotFound => {
+                    "You don't have an agent to delete.".to_string()
+                }
+                crate::provision::DeprovisionOutcome::Failed => {
+                    "Deletion failed — try again in a minute or contact the operator. \
+                     Nothing was deleted."
+                        .to_string()
+                }
+            },
+            "restart" => match crate::provision::restart_session(state, &user_id).await {
+                crate::provision::RestartOutcome::Restarted => {
+                    "Restarting — your agent's memory is untouched, give it a \
+                     moment to come back."
+                        .to_string()
+                }
+                crate::provision::RestartOutcome::NotFound => {
+                    "You don't have an agent to restart.".to_string()
+                }
+                crate::provision::RestartOutcome::Failed => {
+                    "Restart failed — try again in a minute or contact the operator.".to_string()
+                }
             },
             _ => return,
         };
