@@ -22,19 +22,34 @@ jobs:
       - run: cargo test
 
   docker:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: Platform slug
+        run: |
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_SLUG=${platform//\//-}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
-      - name: Validate image build (amd64, no push)
+      - name: Validate image build (no push)
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: ${{ matrix.platform }}
           push: false
-          # Scope shared with release.yml's amd64 leg so releases start from
-          # warm dependency layers built here on main.
-          cache-from: type=gha,scope=linux-amd64
-          cache-to: type=gha,mode=max,scope=linux-amd64
+          # Same scope names as release.yml's per-arch legs, so both amd64
+          # and arm64 releases start from dependency layers warmed here on
+          # every push to main. Before this matrix, only linux-amd64 ever
+          # got warmed by CI — the arm64 release leg was cold on every
+          # single release.
+          cache-from: type=gha,scope=${{ env.PLATFORM_SLUG }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_SLUG }}
 
   conformance:
     runs-on: ubuntu-latest
