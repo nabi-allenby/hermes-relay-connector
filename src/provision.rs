@@ -303,7 +303,7 @@ pub async fn restart_session(state: &AppState, user_id: &str) -> RestartOutcome 
     }
 }
 
-/// What `/dashboard` did, for the ephemeral reply.
+/// What `/gateway` did, for the ephemeral reply.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DashboardOutcome {
     /// The pod was poked awake; `url` is the user's dashboard link.

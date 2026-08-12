@@ -70,7 +70,7 @@ pub struct Config {
     /// and to use the provisioning commands. Empty ⇒ no author gate.
     pub allowed_users: Vec<String>,
     /// `HRC_DASHBOARD_URL_TEMPLATE`: per-session dashboard URL template for
-    /// the `/dashboard` slash command, with the literal `{session}`
+    /// the `/gateway` slash command, with the literal `{session}`
     /// placeholder (e.g. `https://{session}.agents.example.com`). Unset ⇒
     /// the command reports desktop access as not configured.
     pub dashboard_url_template: Option<String>,

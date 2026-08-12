@@ -99,8 +99,8 @@ impl Discord {
             )
             .build(),
             CommandBuilder::new(
-                "dashboard",
-                "Wake your session and get its dashboard link",
+                "gateway",
+                "Wake your session and get its gateway link",
                 CommandType::ChatInput,
             )
             .build(),
@@ -312,9 +312,9 @@ impl Discord {
                     "Restart failed — try again in a minute or contact the operator.".to_string()
                 }
             },
-            "dashboard" => match crate::provision::dashboard_session(state, &user_id).await {
+            "gateway" => match crate::provision::dashboard_session(state, &user_id).await {
                 crate::provision::DashboardOutcome::Ready { url } => format!(
-                    "Your dashboard is waking up: <{url}>\n\
+                    "Your gateway is waking up: <{url}>\n\
                      If the page shows an error, give it a few seconds and reload."
                 ),
                 crate::provision::DashboardOutcome::NotConfigured => {
