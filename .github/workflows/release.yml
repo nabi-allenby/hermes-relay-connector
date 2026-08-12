@@ -96,3 +96,20 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
+      # Downstream notify (#38): tell hermes-cluster a connector release
+      # exists so its connector-bump workflow opens the chart PR
+      # (hermes-cluster#18). Cross-repo dispatch needs a PAT — the default
+      # GITHUB_TOKEN is scoped to this repo. Missing secret = visible skip,
+      # never a failed release.
+      - name: Dispatch connector-release to hermes-cluster
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+        run: |
+          if [ -z "$CROSS_REPO_TOKEN" ]; then
+            echo "::notice::CROSS_REPO_TOKEN not configured; skipping hermes-cluster dispatch"
+            exit 0
+          fi
+          GH_TOKEN="$CROSS_REPO_TOKEN" gh api \
+            repos/nabi-allenby/hermes-cluster/dispatches \
+            -f event_type=connector-release \
+            -f "client_payload[version]=${GITHUB_REF_NAME#v}"

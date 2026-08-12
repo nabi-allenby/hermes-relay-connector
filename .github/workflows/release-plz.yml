@@ -1,0 +1,54 @@
+# Release automation (#38). Two halves, per the release-plz docs:
+#   release-pr  — keeps a release PR open with the version bump + changelog
+#                 derived from conventional commits since the last tag.
+#   release     — after that PR merges, creates the v* tag, which triggers
+#                 release.yml (per-arch image builds → GHCR + GitHub release).
+#
+# RELEASE_PLZ_TOKEN must be a PAT (or GitHub App token) with write access to
+# this repo: events created with the default GITHUB_TOKEN do not trigger
+# other workflows, so a tag pushed with it would NEVER fire release.yml, and
+# the release PR would get no CI runs. The fallback to github.token exists
+# only so the workflow degrades visibly instead of failing to start.
+name: release-plz
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# The two jobs share tag/PR state; never run them concurrently.
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-plz-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}
+
+  release-plz-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || github.token }}

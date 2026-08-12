@@ -1,0 +1,25 @@
+# Release automation (#38): release-plz opens a release PR (version bump +
+# changelog from conventional commits); merging it tags v{version}, which
+# fires the existing release.yml (native per-arch image builds → GHCR
+# manifest + GitHub release). This file only configures the PR/tag half.
+
+[workspace]
+# The release artifact is the GHCR image, never a crates.io publish.
+publish = false
+# release.yml owns the GitHub release (it waits for the multi-arch image
+# and generates notes); release-plz only creates the tag.
+git_release_enable = true
+git_release_draft = false
+# Binary crate: cargo-semver-checks is for library APIs.
+semver_check = false
+changelog_update = true
+
+[[package]]
+name = "hermes-relay-connector"
+# Tag shape must match release.yml's trigger (`v*`) and the historical line
+# (v0.1.0 … v0.7.0).
+git_tag_name = "v{{ version }}"
+# The GitHub release itself still comes from release.yml's `gh release
+# create` after the image manifest is pushed — creating it here too would
+# race that job on the same tag.
+git_release_enable = false
